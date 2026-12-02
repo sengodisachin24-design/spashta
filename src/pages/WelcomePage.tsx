@@ -12,45 +12,125 @@ import {
   Info,
   LogIn,
   UserPlus,
+  KeyRound,
+  QrCode,
+  Copy,
+  Download,
+  Lock,
+  Smartphone,
+  ArrowLeft,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { SpashtaMascot } from '../components/mascot/SpashtaMascot';
 
+type AuthStep =
+  | 'details'
+  | 'verify_email'
+  | 'totp_enroll'
+  | 'recovery_codes'
+  | 'recovery_code_login'
+  | 'lost_device_recovery'
+  | 'legacy_migration';
+
+interface AuthServerStatus {
+  ready: boolean;
+  firebaseAdminInitialized?: boolean;
+  customTokenReady?: boolean;
+  totpEncryptionReady?: boolean;
+  legacyMigrationEmailReady?: boolean;
+  blockerMessage?: string | null;
+}
+
+interface PendingSessionHandoff {
+  customToken: string;
+  profileSeed?: {
+    fullName?: string;
+    email?: string;
+    age?: number;
+    isMinor?: boolean;
+    guardianEmail?: string;
+    guardianConsentGiven?: boolean;
+    isEmailVerified?: boolean;
+  };
+}
+
 export const WelcomePage: React.FC = () => {
-  const { registerUser, signInWithEmailOtp, signInWithGoogle, user, navigateTo } = useApp();
+  const {
+    user,
+    navigateTo,
+    setAuthFlowLocked,
+    signUpWithEmailPassword,
+    resendEmailVerificationLink,
+    refreshAndCheckEmailVerified,
+    signInWithPasswordForRecovery,
+    sendRecoveryPasswordReset,
+    signInWithGoogleForMigration,
+    signInWithMigrationToken,
+    completeTotpSession,
+  } = useApp();
 
-  // Tab: 'signup' or 'login'
-  const [authTab, setAuthTab] = useState<'signup' | 'login'>('signup');
+  // Tab: 'login' (default for returning users) or 'signup'
+  const [authTab, setAuthTab] = useState<'login' | 'signup'>('login');
+  const [step, setStep] = useState<AuthStep>('details');
 
-  // Step: 'details' | 'otp' | 'guardian_otp' | 'google_onboarding'
-  const [step, setStep] = useState<'details' | 'otp' | 'guardian_otp' | 'google_onboarding'>('details');
+  // Server capability readiness
+  const [serverStatus, setServerStatus] = useState<AuthServerStatus | null>(null);
 
-  // Form Fields
+  // Registration & Login fields
   const [fullName, setFullName] = useState('');
   const [age, setAge] = useState<number | ''>(21);
   const [email, setEmail] = useState('');
-  const [isGoogleAuthBusy, setIsGoogleAuthBusy] = useState(false);
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
 
-  // Minor Safety flow
+  // Minor safety fields
   const isMinor = typeof age === 'number' && age < 18;
   const [guardianEmail, setGuardianEmail] = useState('');
   const [guardianConsentGiven, setGuardianConsentGiven] = useState(false);
 
-  // OTP Verification state
-  const [otpCode, setOtpCode] = useState('');
-  const [cooldown, setCooldown] = useState(0);
+  // TOTP verification state (normal login & enrollment confirm)
+  const [totpCode, setTotpCode] = useState('');
+  const [recoveryCodeInput, setRecoveryCodeInput] = useState('');
+
+  // Short-lived Enrollment QR Session state (kept strictly in memory, never localStorage)
+  const [enrollmentId, setEnrollmentId] = useState<string | null>(null);
+  const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string | null>(null);
+  const [manualEntryKey, setManualEntryKey] = useState<string | null>(null);
+  const [showManualKey, setShowManualKey] = useState(false);
+  const [enrollSecondsLeft, setEnrollSecondsLeft] = useState(0);
+  const [activeIdToken, setActiveIdToken] = useState<string | null>(null);
+  const [isReenrollFlow, setIsReenrollFlow] = useState(false);
+  const [isLegacyMigrationFlow, setIsLegacyMigrationFlow] = useState(false);
+
+  // Recovery codes confirmation
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [savedCodesConfirmed, setSavedCodesConfirmed] = useState(false);
+  const [copiedCodes, setCopiedCodes] = useState(false);
+  const [pendingSession, setPendingSession] = useState<PendingSessionHandoff | null>(null);
+
+  // Legacy Email OTP migration sub-state
+  const [migrationEmail, setMigrationEmail] = useState('');
+  const [migrationOtpCode, setMigrationOtpCode] = useState('');
+  const [migrationOtpSent, setMigrationOtpSent] = useState(false);
+
+  // UI feedback
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
-  const [deliveryMethod, setDeliveryMethod] = useState<string | null>(null);
 
-  // Cooldown countdown timer
   useEffect(() => {
-    if (cooldown > 0) {
-      const timer = setTimeout(() => setCooldown((prev) => prev - 1), 1000);
-      return () => clearTimeout(timer);
+    fetch('/api/auth/status')
+      .then((res) => res.json())
+      .then((data) => setServerStatus(data))
+      .catch(() => setServerStatus(null));
+  }, []);
+
+  useEffect(() => {
+    if (enrollSecondsLeft > 0 && step === 'totp_enroll') {
+      const t = setTimeout(() => setEnrollSecondsLeft((s) => s - 1), 1000);
+      return () => clearTimeout(t);
     }
-  }, [cooldown]);
+  }, [enrollSecondsLeft, step]);
 
   async function safeParseResponse(res: Response) {
     const text = await res.text();
@@ -61,19 +141,49 @@ export const WelcomePage: React.FC = () => {
     }
   }
 
-  const handleSendOtp = async (targetEmail: string, isGuardian = false) => {
+  const clearFeedback = () => {
     setErrorMessage('');
     setSuccessMessage('');
-    setIsLoading(true);
+  };
 
+  const resetToMainAuth = () => {
+    setAuthFlowLocked(false);
+    setStep('details');
+    setTotpCode('');
+    setRecoveryCodeInput('');
+    setEnrollmentId(null);
+    setQrCodeDataUrl(null);
+    setManualEntryKey(null);
+    setShowManualKey(false);
+    setActiveIdToken(null);
+    setRecoveryCodes([]);
+    setSavedCodesConfirmed(false);
+    setPendingSession(null);
+    setIsReenrollFlow(false);
+    setIsLegacyMigrationFlow(false);
+    setMigrationOtpSent(false);
+    setMigrationOtpCode('');
+    clearFeedback();
+  };
+
+  // Start authenticated TOTP enrollment ceremony on backend
+  const startTotpEnrollmentCeremony = async (
+    idToken: string,
+    opts: { reenroll?: boolean; isLegacyMigration?: boolean; emailOverride?: string } = {}
+  ) => {
+    setIsLoading(true);
+    clearFeedback();
     try {
-      const res = await fetch('/api/otp/send', {
+      const res = await fetch('/api/auth/totp/enroll/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({
-          email: targetEmail,
-          mode: authTab === 'login' && !isGuardian ? 'login' : 'register',
-          fullName: authTab === 'signup' ? fullName.trim() : undefined,
+          reenroll: Boolean(opts.reenroll),
+          isLegacyMigration: Boolean(opts.isLegacyMigration),
+          fullName: fullName.trim() || undefined,
           age: typeof age === 'number' ? age : undefined,
           guardianEmail: isMinor ? guardianEmail.trim() : undefined,
           guardianConsentGiven: isMinor ? guardianConsentGiven : false,
@@ -82,90 +192,182 @@ export const WelcomePage: React.FC = () => {
 
       const data = await safeParseResponse(res);
       setIsLoading(false);
-      setDeliveryMethod(data.deliveryMethod || null);
 
-      if (!res.ok || !data.emailDelivered) {
-        setErrorMessage(
-          data.error || 'Unable to send verification email. Please try again later.'
-        );
-        if (data.waitSeconds) setCooldown(data.waitSeconds);
+      if (!res.ok) {
+        setErrorMessage(data.error || 'Could not start Microsoft Authenticator enrollment.');
         return false;
       }
 
-      setSuccessMessage('Verification code sent to your email.');
-      setOtpCode('');
-      setCooldown(data.cooldownSeconds || 60);
+      if (opts.emailOverride) setEmail(opts.emailOverride);
+      setActiveIdToken(idToken);
+      setEnrollmentId(data.enrollmentId);
+      setQrCodeDataUrl(data.qrCodeDataUrl);
+      setManualEntryKey(data.manualEntryKey);
+      setEnrollSecondsLeft(data.expiresInSeconds || 600);
+      setIsReenrollFlow(Boolean(opts.reenroll));
+      setIsLegacyMigrationFlow(Boolean(opts.isLegacyMigration));
+      setTotpCode('');
+      setStep('totp_enroll');
       return true;
     } catch {
       setIsLoading(false);
-      setErrorMessage('Could not reach the verification server. Please refresh and try again.');
+      setErrorMessage('Could not connect to server to generate your Authenticator QR code.');
       return false;
     }
   };
 
-  const handleSubmitDetails = async (e: React.FormEvent) => {
+  // DAILY LOGIN: Email + 6-digit Microsoft Authenticator TOTP Code
+  const handleTotpLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage('');
-    setDeliveryMethod(null);
+    clearFeedback();
 
     const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
-      setErrorMessage('Please enter a valid email address.');
+    const cleanCode = totpCode.trim().replace(/\s+/g, '');
+
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setErrorMessage('Please enter your registered email address.');
       return;
     }
-
-    if (authTab === 'signup') {
-      if (!fullName.trim()) {
-        setErrorMessage('Please enter your full name.');
-        return;
-      }
-      if (!age || age < 10 || age > 115) {
-        setErrorMessage('Please enter a valid age (10 or above).');
-        return;
-      }
-
-      if (isMinor) {
-        if (!guardianEmail || !guardianEmail.includes('@')) {
-          setErrorMessage('Please provide a parent or guardian email address.');
-          return;
-        }
-        if (guardianEmail.trim().toLowerCase() === cleanEmail) {
-          setErrorMessage('Guardian email must be different from your own email.');
-          return;
-        }
-        if (!guardianConsentGiven) {
-          setErrorMessage('Please acknowledge the guardian consent agreement.');
-          return;
-        }
-      }
-    }
-
-    const sent = await handleSendOtp(cleanEmail);
-    if (sent) {
-      setOtpCode('');
-      setStep('otp');
-    }
-  };
-
-  const handleVerifyOtp = async () => {
-    const code = otpCode.trim();
-    setErrorMessage('');
-    setSuccessMessage('');
-
-    if (!/^\d{6}$/.test(code)) {
-      setErrorMessage('Please enter the exact 6-digit verification code sent to your email.');
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setErrorMessage('Open Microsoft Authenticator and enter your current six-digit code.');
       return;
     }
 
     setIsLoading(true);
     try {
-      const res = await fetch('/api/otp/verify', {
+      const res = await fetch('/api/auth/totp/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode }),
+      });
+
+      const data = await safeParseResponse(res);
+      if (!res.ok) {
+        setIsLoading(false);
+        setErrorMessage(data.error || 'Invalid email or Authenticator code.');
+        return;
+      }
+
+      await completeTotpSession(data.customToken);
+      setIsLoading(false);
+    } catch (err) {
+      setIsLoading(false);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to complete Authenticator login.');
+    }
+  };
+
+  // SIGN UP STEP 1: Email + Password + Profile -> Firebase Email Verification Link
+  const handleSignupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!fullName.trim()) {
+      setErrorMessage('Please enter your full name.');
+      return;
+    }
+    if (!age || age < 10 || age > 115) {
+      setErrorMessage('Please enter a valid age (10 or above).');
+      return;
+    }
+    if (isMinor) {
+      if (!guardianEmail || !guardianEmail.includes('@')) {
+        setErrorMessage('Please provide a parent or legal guardian email address.');
+        return;
+      }
+      if (guardianEmail.trim().toLowerCase() === cleanEmail) {
+        setErrorMessage('Guardian email must be different from your own email.');
+        return;
+      }
+      if (!guardianConsentGiven) {
+        setErrorMessage('Please acknowledge parent/guardian consent & supervision before continuing.');
+        return;
+      }
+    }
+    if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+      setErrorMessage('Please enter a valid email address.');
+      return;
+    }
+    if (password.length < 8) {
+      setErrorMessage('Please choose a password of at least 8 characters for account verification & recovery.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMessage('Passwords do not match.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      await signUpWithEmailPassword(cleanEmail, password, fullName.trim());
+      setIsLoading(false);
+      setSuccessMessage(`A verification link was sent to ${cleanEmail}. Click it in your inbox, then continue below.`);
+      setStep('verify_email');
+    } catch (err: any) {
+      setIsLoading(false);
+      const msg = err?.code || err?.message || String(err);
+      if (String(msg).includes('email-already-in-use')) {
+        setErrorMessage(
+          'An account with this email already exists. If it already uses Microsoft Authenticator, switch to Log In. If you created it recently and need to finish email verification/setup, use "Forgot or Resume Setup" under Log In.'
+        );
+      } else if (String(msg).includes('weak-password')) {
+        setErrorMessage('Please choose a stronger password (minimum 8 characters with letters and numbers).');
+      } else {
+        setErrorMessage(`Registration failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  };
+
+  // SIGN UP STEP 2: Check Firebase email_verified and launch QR enrollment
+  const handleConfirmEmailVerified = async () => {
+    clearFeedback();
+    setIsLoading(true);
+    try {
+      const status = await refreshAndCheckEmailVerified();
+      if (!status.emailVerified || !status.idToken) {
+        setIsLoading(false);
+        setErrorMessage(
+          'Your email is not verified yet. Please click the verification link sent to your inbox (check spam if needed), then click this button again.'
+        );
+        return;
+      }
+
+      await startTotpEnrollmentCeremony(status.idToken, {
+        reenroll: false,
+        isLegacyMigration: false,
+      });
+    } catch (err) {
+      setIsLoading(false);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to check verification status.');
+    }
+  };
+
+  // SIGN UP / MIGRATION / RE-ENROLL STEP 3: Confirm first 6-digit Microsoft Authenticator code
+  const handleVerifySetupCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+
+    const cleanCode = totpCode.trim().replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setErrorMessage('Enter the 6-digit code displayed in Microsoft Authenticator after scanning the QR code.');
+      return;
+    }
+    if (!activeIdToken) {
+      setErrorMessage('Enrollment session expired. Please restart setup.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/auth/totp/enroll/verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeIdToken}`,
+        },
         body: JSON.stringify({
-          email: email.trim().toLowerCase(),
-          code,
-          mode: authTab,
+          enrollmentId,
+          code: cleanCode,
         }),
       });
 
@@ -173,151 +375,275 @@ export const WelcomePage: React.FC = () => {
       setIsLoading(false);
 
       if (!res.ok) {
-        setErrorMessage(data.error || 'Verification failed. Please check the code.');
+        setErrorMessage(data.error || 'Could not verify setup code. Please check the active code.');
         return;
       }
 
-      // If minor registering for the first time and guardian not verified yet
-      if (authTab === 'signup' && isMinor && guardianEmail && step !== 'guardian_otp') {
-        setOtpCode('');
-        const guardianSent = await handleSendOtp(guardianEmail, true);
-        if (guardianSent) {
-          setSuccessMessage('Your email is verified! A verification code has now been sent to your parent/guardian.');
-          setStep('guardian_otp');
-        }
-        return;
-      }
-
-      // Complete sign-in / registration
-      await signInWithEmailOtp(data.customToken, {
-        fullName: data.fullName || fullName.trim(),
-        email: email.trim().toLowerCase(),
-        age: typeof age === 'number' ? age : 21,
-        isMinor: typeof age === 'number' && age < 18,
-        guardianEmail: guardianEmail ? guardianEmail.trim() : undefined,
-        guardianConsentGiven,
-        isEmailVerified: true,
+      // Clear sensitive QR state from UI immediately and present one-time recovery codes
+      setQrCodeDataUrl(null);
+      setManualEntryKey(null);
+      setTotpCode('');
+      setRecoveryCodes(Array.isArray(data.recoveryCodes) ? data.recoveryCodes : []);
+      setSavedCodesConfirmed(false);
+      setPendingSession({
+        customToken: data.customToken,
+        profileSeed: {
+          fullName: data.profileSeed?.fullName || fullName.trim() || 'Traveler',
+          email: data.email || email.trim().toLowerCase(),
+          age: data.profileSeed?.age ?? (typeof age === 'number' ? age : 21),
+          isMinor: data.profileSeed?.isMinor ?? isMinor,
+          guardianEmail: data.profileSeed?.guardianEmail || (isMinor ? guardianEmail.trim() : undefined),
+          guardianConsentGiven: data.profileSeed?.guardianConsentGiven ?? guardianConsentGiven,
+          isEmailVerified: true,
+        },
       });
-    } catch (err) {
+      setSuccessMessage('Microsoft Authenticator verified! Save your one-time recovery codes before entering.');
+      setStep('recovery_codes');
+    } catch {
       setIsLoading(false);
-      setErrorMessage(`Verification error: ${err instanceof Error ? err.message : String(err)}`);
+      setErrorMessage('Network error while confirming Authenticator setup.');
     }
   };
 
-  const handleVerifyGuardianOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMessage('');
-
-    const code = otpCode.trim();
-    if (!/^\d{6}$/.test(code)) {
-      setErrorMessage('Please enter the 6-digit code sent to your parent or guardian email.');
+  // STEP 4: User confirms recovery codes saved -> establish Firebase session
+  const handleFinishWithSavedRecoveryCodes = async () => {
+    clearFeedback();
+    if (!savedCodesConfirmed) {
+      setErrorMessage('Please confirm that you have safely saved your recovery codes.');
+      return;
+    }
+    if (!pendingSession?.customToken) {
+      setErrorMessage('Authentication session unavailable. Ensure Firebase Admin service credentials are configured.');
       return;
     }
 
     setIsLoading(true);
     try {
-      const res = await fetch('/api/otp/verify', {
+      await completeTotpSession(pendingSession.customToken, pendingSession.profileSeed);
+      setRecoveryCodes([]);
+      setPendingSession(null);
+      setIsLoading(false);
+    } catch (err) {
+      setIsLoading(false);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to establish authenticated session.');
+    }
+  };
+
+  const handleCopyRecoveryCodes = async () => {
+    if (recoveryCodes.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(recoveryCodes.join('\n'));
+      setCopiedCodes(true);
+      setTimeout(() => setCopiedCodes(false), 2500);
+    } catch {
+      // ignore clipboard restriction
+    }
+  };
+
+  const handleDownloadRecoveryCodes = () => {
+    const content = [
+      'SPASHTA — One-Time Recovery Codes',
+      `Account: ${email}`,
+      `Generated: ${new Date().toISOString()}`,
+      '',
+      'Store these codes safely offline. Each code can be used ONCE if you lose access to Microsoft Authenticator:',
+      '',
+      ...recoveryCodes.map((c, idx) => `${idx + 1}. ${c}`),
+    ].join('\n');
+
+    const blob = new Blob([content], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'SPASHTA-Recovery-Codes.txt';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // RECOVERY PATH A: Single-Use Recovery Code Login
+  const handleRecoveryCodeLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setErrorMessage('Please enter your registered email address.');
+      return;
+    }
+    if (recoveryCodeInput.trim().length < 8) {
+      setErrorMessage('Please enter a valid one-time recovery code.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/auth/totp/recover-with-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: guardianEmail.trim().toLowerCase(), code }),
+        body: JSON.stringify({
+          email: cleanEmail,
+          recoveryCode: recoveryCodeInput.trim(),
+        }),
       });
 
       const data = await safeParseResponse(res);
-      setIsLoading(false);
-
       if (!res.ok) {
-        setErrorMessage(data.error || 'Guardian verification failed. Please check the code.');
+        setIsLoading(false);
+        setErrorMessage(data.error || 'Invalid email or recovery code.');
         return;
       }
 
-      await registerUser({
-        fullName: fullName.trim(),
-        email: email.trim().toLowerCase(),
-        age: Number(age),
-        isMinor: true,
-        guardianEmail: guardianEmail.trim(),
-        guardianConsentGiven: true,
-        isEmailVerified: true,
-      });
-    } catch {
+      await completeTotpSession(data.customToken);
       setIsLoading(false);
-      setErrorMessage('Could not complete guardian verification. Please try again.');
+    } catch (err) {
+      setIsLoading(false);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to recover account.');
     }
   };
 
-  const handleGoogleSignIn = async () => {
-    setErrorMessage('');
-    setSuccessMessage('');
-    setDeliveryMethod(null);
-    setIsGoogleAuthBusy(true);
-    try {
-      const outcome = await signInWithGoogle();
-      setIsGoogleAuthBusy(false);
-      if (outcome.isNewUser) {
-        if (!fullName.trim() && outcome.displayName) {
-          setFullName(outcome.displayName);
-        }
-        setEmail(outcome.email);
-        setSuccessMessage(`Google verified ${outcome.email}! Confirm your age below to finish setting up your sanctuary.`);
-        setStep('google_onboarding');
-      }
-    } catch (err: unknown) {
-      setIsGoogleAuthBusy(false);
-      const msg = err instanceof Error ? err.message : 'Google sign-in was cancelled or blocked.';
-      if (msg.includes('popup-closed-by-user') || msg.includes('cancelled')) {
-        setErrorMessage('Google sign-in popup was closed. Please try again.');
-      } else if (msg.includes('popup-blocked')) {
-        setErrorMessage('Your browser blocked the Google popup. Please allow popups for this site and try again.');
-      } else {
-        setErrorMessage(msg);
-      }
-    }
-  };
-
-  const handleCompleteGoogleOnboarding = async (e: React.FormEvent) => {
+  // RECOVERY PATH B: Verified Email + Password Lost-Device Re-enrollment
+  const handleLostDevicePasswordVerify = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage('');
+    clearFeedback();
 
-    if (!fullName.trim()) {
-      setErrorMessage('Please enter your name.');
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) {
+      setErrorMessage('Enter both your registered email and password.');
       return;
-    }
-    if (!age || age < 10 || age > 115) {
-      setErrorMessage('Please enter a valid age (10 or above).');
-      return;
-    }
-
-    if (isMinor) {
-      if (!guardianEmail || !guardianEmail.includes('@')) {
-        setErrorMessage('Please provide a parent or guardian email address.');
-        return;
-      }
-      if (guardianEmail.trim().toLowerCase() === email.trim().toLowerCase()) {
-        setErrorMessage('Guardian email must be different from your own email.');
-        return;
-      }
-      if (!guardianConsentGiven) {
-        setErrorMessage('Please acknowledge the guardian consent agreement.');
-        return;
-      }
     }
 
     setIsLoading(true);
     try {
-      await registerUser({
-        fullName: fullName.trim(),
-        email: email.trim(),
-        age: Number(age),
-        isMinor,
-        guardianEmail: isMinor ? guardianEmail.trim() : undefined,
-        guardianConsentGiven: isMinor ? guardianConsentGiven : false,
-        isEmailVerified: true,
+      const authResult = await signInWithPasswordForRecovery(cleanEmail, password);
+      if (!authResult.emailVerified) {
+        setIsLoading(false);
+        setErrorMessage('Your email is not verified yet. Please click the verification link in your inbox first.');
+        setStep('verify_email');
+        return;
+      }
+
+      await startTotpEnrollmentCeremony(authResult.idToken, {
+        reenroll: true,
+        isLegacyMigration: false,
+        emailOverride: cleanEmail,
+      });
+    } catch (err: any) {
+      setIsLoading(false);
+      setErrorMessage(
+        err?.message?.includes('invalid-credential') || err?.code === 'auth/invalid-credential'
+          ? 'Incorrect email or password. Use "Send Password Reset Link" if you need to reset via your inbox.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to verify credentials.'
+      );
+    }
+  };
+
+  // LEGACY MIGRATION PATH A: Google Sign-In Verification inside dedicated migration wizard
+  const handleLegacyGoogleMigration = async () => {
+    clearFeedback();
+    setIsLoading(true);
+    try {
+      const outcome = await signInWithGoogleForMigration();
+      const checkRes = await fetch('/api/auth/migration/google-verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${outcome.idToken}`,
+        },
+      });
+      const checkData = await safeParseResponse(checkRes);
+
+      if (!checkRes.ok) {
+        setIsLoading(false);
+        setAuthFlowLocked(false);
+        setErrorMessage(checkData.error || 'Account cannot use Google migration.');
+        return;
+      }
+
+      setFullName(outcome.displayName || 'Traveler');
+      await startTotpEnrollmentCeremony(outcome.idToken, {
+        reenroll: false,
+        isLegacyMigration: true,
+        emailOverride: outcome.email,
+      });
+    } catch (err) {
+      setIsLoading(false);
+      setAuthFlowLocked(false);
+      setErrorMessage(err instanceof Error ? err.message : 'Google migration verification cancelled.');
+    }
+  };
+
+  // LEGACY MIGRATION PATH B: Existing Email OTP Users (only if un-migrated)
+  const handleSendLegacyMigrationOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    const cleanEmail = migrationEmail.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setErrorMessage('Enter your existing SPASHTA account email address.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/auth/migration/otp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+      const data = await safeParseResponse(res);
+      setIsLoading(false);
+      if (!res.ok) {
+        setErrorMessage(data.error || 'Could not start migration verification.');
+        return;
+      }
+      setMigrationOtpSent(true);
+      setSuccessMessage('One-time migration code sent to your email.');
+    } catch {
+      setIsLoading(false);
+      setErrorMessage('Unable to reach migration server.');
+    }
+  };
+
+  const handleVerifyLegacyMigrationOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/auth/migration/otp/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: migrationEmail.trim().toLowerCase(),
+          code: migrationOtpCode.trim(),
+        }),
+      });
+      const data = await safeParseResponse(res);
+      if (!res.ok) {
+        setIsLoading(false);
+        setErrorMessage(data.error || 'Invalid migration verification code.');
+        return;
+      }
+
+      // Temporarily authenticate into existing Firebase UID strictly under migration lock to enroll TOTP
+      const idToken = await signInWithMigrationToken(data.customToken);
+
+      await startTotpEnrollmentCeremony(idToken, {
+        reenroll: false,
+        isLegacyMigration: true,
+        emailOverride: migrationEmail.trim().toLowerCase(),
       });
     } catch {
-      setErrorMessage('Could not save your profile. Please try again.');
-    } finally {
       setIsLoading(false);
+      setAuthFlowLocked(false);
+      setErrorMessage('Could not verify migration code.');
     }
+  };
+
+  const formatTimer = (secs: number) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
   return (
@@ -341,9 +667,11 @@ export const WelcomePage: React.FC = () => {
             size="lg"
             showSpeechBubble={true}
             speechText={
-              authTab === 'login'
-                ? "Welcome back, friend! Let's sign in to your sanctuary."
-                : "Welcome! I'm Spashy. Let's find a little clarity together."
+              step === 'totp_enroll'
+                ? 'Scan the QR code in Microsoft Authenticator to protect your sanctuary!'
+                : authTab === 'login'
+                ? "Welcome back! Open Microsoft Authenticator and enter your 6-digit code."
+                : "Welcome! I'm Spashy. Let's secure your sanctuary together."
             }
           />
           <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-[#FFE39A] border border-[#F5C754] text-[#7A5B0B] text-xs font-black uppercase tracking-wider mt-3 shadow-sm">
@@ -358,7 +686,7 @@ export const WelcomePage: React.FC = () => {
           </p>
         </div>
 
-        {/* Existing user quick return banner */}
+        {/* Existing active user quick return banner */}
         {user && (
           <div className="mb-6 p-4 rounded-2xl bg-[#FFF0D9] border-2 border-[#FFE39A] flex items-center justify-between shadow-sm">
             <div>
@@ -374,55 +702,45 @@ export const WelcomePage: React.FC = () => {
           </div>
         )}
 
+        {/* Server Firebase Admin / Encryption Readiness Notice (Never Bypasses) */}
+        {serverStatus && serverStatus.ready === false && (
+          <div className="mb-6 p-4 rounded-2xl bg-amber-50 border-2 border-amber-300 text-amber-950 text-xs space-y-1.5 shadow-sm">
+            <div className="flex items-center gap-2 font-black uppercase tracking-wider text-amber-800">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>Backend Firebase Admin Configuration Required</span>
+            </div>
+            <p className="leading-relaxed font-medium text-amber-900">
+              {serverStatus.blockerMessage ||
+                'Add valid FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY, and TOTP_ENCRYPTION_KEY to .env before Authenticator sessions can be issued.'}
+            </p>
+          </div>
+        )}
+
         {/* Feedback Alerts */}
         {errorMessage && (
-          <div className="mb-6 p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-900 text-xs sm:text-sm space-y-2 shadow-sm">
-            <div className="flex items-start gap-2.5">
-              <AlertCircle className="w-5 h-5 shrink-0 text-rose-600 mt-0.5" />
-              <span className="font-semibold leading-relaxed">{errorMessage}</span>
-            </div>
-            {(deliveryMethod === 'not_configured' || deliveryMethod === 'resend_error' || deliveryMethod === 'smtp_failed') && (
-              <div className="ml-7 p-3 rounded-xl bg-white/90 border border-rose-200 text-[11px] text-[#525672] space-y-1">
-                <div className="font-bold text-[#292B42]">Email OTP delivery requires valid credentials:</div>
-                <p>Set a valid <code className="bg-[#FFF0D9] px-1 rounded">RESEND_API_KEY</code> from <strong>resend.com</strong> (or Gmail <code className="bg-[#FFF0D9] px-1 rounded">SMTP_USER</code> &amp; App Password <code className="bg-[#FFF0D9] px-1 rounded">SMTP_PASS</code>) in <strong>Settings &gt; Secrets</strong> — or click <strong>Continue with Google</strong> above.</p>
-              </div>
-            )}
+          <div className="mb-6 p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-900 text-xs sm:text-sm flex items-start gap-2.5 shadow-sm">
+            <AlertCircle className="w-5 h-5 shrink-0 text-rose-600 mt-0.5" />
+            <span className="font-semibold leading-relaxed">{errorMessage}</span>
           </div>
         )}
 
         {successMessage && (
           <div className="mb-6 p-4 rounded-2xl bg-emerald-50 border-2 border-emerald-300 text-emerald-900 text-xs sm:text-sm flex items-start gap-2.5 shadow-sm">
             <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 mt-0.5" />
-            <span>{successMessage}</span>
+            <span className="font-semibold leading-relaxed">{successMessage}</span>
           </div>
         )}
 
-        {/* STEP 1: AUTHENTICATION TABS & FORM */}
+        {/* MAIN STEP: LOG IN OR REGISTER */}
         {step === 'details' && (
           <div className="space-y-5">
-            {/* Login / Sign Up Tabs */}
+            {/* Login / Sign Up Switch */}
             <div className="grid grid-cols-2 bg-[#FFF0D9] p-1.5 rounded-2xl border-2 border-[#FFE39A] gap-1 shadow-inner">
               <button
                 type="button"
                 onClick={() => {
-                  setAuthTab('signup');
-                  setErrorMessage('');
-                }}
-                className={`py-2.5 px-4 rounded-xl text-xs font-black transition flex items-center justify-center gap-2 cursor-pointer ${
-                  authTab === 'signup'
-                    ? 'bg-white text-[#292B42] shadow-sm border border-[#FFE39A]'
-                    : 'text-[#525672] hover:text-[#292B42]'
-                }`}
-              >
-                <UserPlus className="w-4 h-4 text-[#7A5B0B]" />
-                <span>Sign Up</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
                   setAuthTab('login');
-                  setErrorMessage('');
+                  clearFeedback();
                 }}
                 className={`py-2.5 px-4 rounded-xl text-xs font-black transition flex items-center justify-center gap-2 cursor-pointer ${
                   authTab === 'login'
@@ -433,230 +751,383 @@ export const WelcomePage: React.FC = () => {
                 <LogIn className="w-4 h-4 text-[#7A5B0B]" />
                 <span>Log In</span>
               </button>
-            </div>
-
-            {/* Google Sign-In */}
-            <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              disabled={isGoogleAuthBusy || isLoading}
-              className="w-full py-3.5 px-5 rounded-2xl bg-white hover:bg-[#FFF9EE] border-2 border-[#FFE39A] text-[#292B42] font-black text-sm shadow-sm hover:shadow-md transition flex items-center justify-center gap-3 cursor-pointer disabled:opacity-60"
-            >
-              {isGoogleAuthBusy ? (
-                <RefreshCw className="w-4 h-4 animate-spin text-[#7A5B0B]" />
-              ) : (
-                <svg className="w-5 h-5" viewBox="0 0 24 24" aria-hidden="true">
-                  <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
-                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
-                  <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
-                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
-                </svg>
-              )}
-              <span>Continue with Google</span>
-            </button>
-
-            <div className="relative flex items-center py-1">
-              <div className="flex-grow border-t border-[#FFE39A]" />
-              <span className="shrink mx-3 text-[11px] font-bold uppercase tracking-wider text-[#8C90A8]">
-                or {authTab === 'signup' ? 'register with' : 'sign in with'} Email OTP
-              </span>
-              <div className="flex-grow border-t border-[#FFE39A]" />
-            </div>
-
-            <form onSubmit={handleSubmitDetails} className="space-y-4">
-              {authTab === 'signup' && (
-                <>
-                  <div>
-                    <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                      Full Name
-                    </label>
-                    <div className="relative">
-                      <User className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
-                      <input
-                        type="text"
-                        required
-                        placeholder="e.g. Jyothika"
-                        value={fullName}
-                        onChange={(e) => setFullName(e.target.value)}
-                        className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                      Age
-                    </label>
-                    <div className="relative">
-                      <Calendar className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
-                      <input
-                        type="number"
-                        min="10"
-                        max="115"
-                        required
-                        placeholder="e.g. 21"
-                        value={age}
-                        onChange={(e) => setAge(e.target.value === '' ? '' : parseInt(e.target.value, 10))}
-                        className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
-                      />
-                    </div>
-                  </div>
-
-                  {/* MINOR SAFETY PROTOCOL */}
-                  {isMinor && (
-                    <div className="p-4 rounded-2xl bg-[#FFF0D9] border-2 border-[#FFE39A] space-y-3 animate-fadeIn">
-                      <div className="flex items-center gap-2 text-[#7A5B0B] font-black text-xs uppercase tracking-wider">
-                        <Shield className="w-4 h-4 text-[#F5C754]" />
-                        Minor Safety &amp; Guardian Consent
-                      </div>
-                      <p className="text-xs text-[#525672] leading-relaxed font-medium">
-                        Because you are under 18, SPASHTA guarantees a safe, wholesome mindful reflection experience.
-                        Romantic roleplay is strictly disabled.
-                      </p>
-                      <div>
-                        <label className="block text-[11px] font-bold text-[#292B42] mb-1">
-                          Parent or Legal Guardian Email
-                        </label>
-                        <input
-                          type="email"
-                          required
-                          placeholder="parent@domain.com"
-                          value={guardianEmail}
-                          onChange={(e) => setGuardianEmail(e.target.value)}
-                          className="w-full px-3.5 py-2.5 bg-white border-2 border-[#FFE39A] rounded-xl text-[#292B42] text-xs focus:ring-2 focus:ring-[#FFE39A]"
-                        />
-                      </div>
-                      <label className="flex items-start gap-2.5 text-xs text-[#525672] cursor-pointer pt-1 font-medium">
-                        <input
-                          type="checkbox"
-                          checked={guardianConsentGiven}
-                          onChange={(e) => setGuardianConsentGiven(e.target.checked)}
-                          className="mt-0.5 rounded accent-[#F5C754] w-4 h-4"
-                        />
-                        <span>
-                          I confirm that my parent or legal guardian knows I am using SPASHTA and agrees to the platform terms.
-                        </span>
-                      </label>
-                    </div>
-                  )}
-                </>
-              )}
-
-              <div>
-                <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                  Email Address
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
-                  <input
-                    type="email"
-                    required
-                    placeholder="your.email@gmail.com"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
-                  />
-                </div>
-              </div>
 
               <button
-                type="submit"
-                disabled={isLoading || isGoogleAuthBusy}
-                className="w-full mt-4 py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:shadow-xl hover:scale-102 active:scale-98 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+                type="button"
+                onClick={() => {
+                  setAuthTab('signup');
+                  clearFeedback();
+                }}
+                className={`py-2.5 px-4 rounded-xl text-xs font-black transition flex items-center justify-center gap-2 cursor-pointer ${
+                  authTab === 'signup'
+                    ? 'bg-white text-[#292B42] shadow-sm border border-[#FFE39A]'
+                    : 'text-[#525672] hover:text-[#292B42]'
+                }`}
               >
-                {isLoading ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <>
-                    <span>{authTab === 'signup' ? 'Send Verification Code' : 'Send Login Code'}</span>
-                    <ArrowRight className="w-4 h-4 stroke-[3]" />
-                  </>
-                )}
+                <UserPlus className="w-4 h-4 text-[#7A5B0B]" />
+                <span>Register</span>
               </button>
-            </form>
+            </div>
+
+            {/* EXISTING USER LOGIN — MICROSOFT AUTHENTICATOR ONLY */}
+            {authTab === 'login' && (
+              <form onSubmit={handleTotpLogin} className="space-y-4">
+                <div className="p-3.5 rounded-2xl bg-[#FFFDF9] border border-[#FFE39A] flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#FFF0D9] border border-[#FFE39A] flex items-center justify-center shrink-0">
+                    <Smartphone className="w-5 h-5 text-[#7A5B0B]" />
+                  </div>
+                  <p className="text-xs text-[#525672] font-medium leading-snug">
+                    Open <strong className="text-[#292B42]">Microsoft Authenticator</strong> on your phone and enter your current 6-digit verification code.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                    Registered Email
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                    <input
+                      type="email"
+                      required
+                      placeholder="your.email@example.com"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                    6-Digit Authenticator Code
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    required
+                    maxLength={6}
+                    placeholder="• • • • • •"
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
+                    className="w-full py-3.5 text-center tracking-[0.5em] font-mono text-xl font-black bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] focus:outline-none focus:border-[#F5C754] shadow-inner"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:shadow-xl hover:scale-102 active:scale-98 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+                >
+                  {isLoading ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <>
+                      <span>Verify and Log In</span>
+                      <ArrowRight className="w-4 h-4 stroke-[3]" />
+                    </>
+                  )}
+                </button>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-[#525672] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearFeedback();
+                      setStep('recovery_code_login');
+                    }}
+                    className="text-[#7A5B0B] hover:underline cursor-pointer flex items-center gap-1"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Use Recovery Code</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearFeedback();
+                      setStep('lost_device_recovery');
+                    }}
+                    className="text-[#525672] hover:text-[#292B42] hover:underline cursor-pointer"
+                  >
+                    Lost phone / Re-enroll device?
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* NEW USER REGISTRATION — EMAIL + PASSWORD + VERIFICATION -> AUTHENTICATOR */}
+            {authTab === 'signup' && (
+              <form onSubmit={handleSignupSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                    Full Name
+                  </label>
+                  <div className="relative">
+                    <User className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. Jyothika"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                    Age
+                  </label>
+                  <div className="relative">
+                    <Calendar className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                    <input
+                      type="number"
+                      min="10"
+                      max="115"
+                      required
+                      value={age}
+                      onChange={(e) => setAge(e.target.value === '' ? '' : parseInt(e.target.value, 10))}
+                      className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
+                    />
+                  </div>
+                </div>
+
+                {isMinor && (
+                  <div className="p-4 rounded-2xl bg-[#FFF0D9] border-2 border-[#FFE39A] space-y-3 animate-fadeIn">
+                    <div className="flex items-center gap-2 text-[#7A5B0B] font-black text-xs uppercase tracking-wider">
+                      <Shield className="w-4 h-4 text-[#F5C754]" />
+                      Minor Safety &amp; Guardian Consent
+                    </div>
+                    <p className="text-xs text-[#525672] leading-relaxed font-medium">
+                      SPASHTA protects under-18 travelers with wholesome reflection rules. Soulmate Mode is strictly disabled.
+                    </p>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#292B42] mb-1">
+                        Parent or Legal Guardian Email
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        placeholder="parent@domain.com"
+                        value={guardianEmail}
+                        onChange={(e) => setGuardianEmail(e.target.value)}
+                        className="w-full px-3.5 py-2.5 bg-white border-2 border-[#FFE39A] rounded-xl text-[#292B42] text-xs focus:ring-2 focus:ring-[#FFE39A]"
+                      />
+                    </div>
+                    <label className="flex items-start gap-2.5 text-xs text-[#525672] cursor-pointer pt-1 font-medium">
+                      <input
+                        type="checkbox"
+                        checked={guardianConsentGiven}
+                        onChange={(e) => setGuardianConsentGiven(e.target.checked)}
+                        className="mt-0.5 rounded accent-[#F5C754] w-4 h-4"
+                      />
+                      <span>
+                        I confirm my parent or legal guardian approves my registration and Authenticator setup.
+                      </span>
+                    </label>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                    Email Address
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                    <input
+                      type="email"
+                      required
+                      placeholder="your.email@example.com"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                      Account Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        placeholder="Min 8 chars"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        className="w-full pl-10 pr-3 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A]"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                      Confirm Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        placeholder="Repeat password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        className="w-full pl-10 pr-3 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-[#525672] font-medium leading-relaxed">
+                  Used strictly to verify email ownership during setup and recovery. Daily logins use Microsoft Authenticator.
+                </p>
+
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:shadow-xl hover:scale-102 active:scale-98 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+                >
+                  {isLoading ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <>
+                      <span>Register &amp; Verify Email</span>
+                      <ArrowRight className="w-4 h-4 stroke-[3]" />
+                    </>
+                  )}
+                </button>
+              </form>
+            )}
+
+            {/* Discrete One-Time Legacy Migration Link */}
+            <div className="pt-3 border-t border-[#FFE39A]/80 text-center">
+              <button
+                type="button"
+                onClick={() => {
+                  clearFeedback();
+                  setStep('legacy_migration');
+                }}
+                className="text-[11px] font-bold text-[#7A5B0B] hover:underline cursor-pointer"
+              >
+                Existing Google or Email OTP user? Complete one-time Authenticator upgrade →
+              </button>
+            </div>
           </div>
         )}
 
-        {/* STEP 1B: NEW GOOGLE USER ONBOARDING */}
-        {step === 'google_onboarding' && (
-          <form onSubmit={handleCompleteGoogleOnboarding} className="space-y-4 animate-fadeIn">
-            <div className="p-4 rounded-2xl bg-emerald-50 border-2 border-emerald-300 text-xs text-emerald-900 flex items-center gap-2.5">
-              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-              <div>
-                <div className="font-black">Verified Google Account</div>
-                <div className="text-emerald-800">{email}</div>
-              </div>
+        {/* STEP 2 (NEW USER): VERIFY FIREBASE EMAIL LINK */}
+        {step === 'verify_email' && (
+          <div className="space-y-5 text-center animate-fadeIn">
+            <div className="w-14 h-14 bg-[#FFF0D9] border-2 border-[#FFE39A] rounded-3xl mx-auto flex items-center justify-center">
+              <Mail className="w-7 h-7 text-[#7A5B0B]" />
             </div>
-
             <div>
-              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                Preferred Name
-              </label>
-              <div className="relative">
-                <User className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
-                <input
-                  type="text"
-                  required
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#FFE39A]"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                Your Age
-              </label>
-              <div className="relative">
-                <Calendar className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
-                <input
-                  type="number"
-                  min="10"
-                  max="115"
-                  required
-                  value={age}
-                  onChange={(e) => setAge(e.target.value === '' ? '' : parseInt(e.target.value, 10))}
-                  className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#FFE39A]"
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={isLoading}
-              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:scale-102 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
-            >
-              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Finish Setup & Choose Your House →'}
-            </button>
-          </form>
-        )}
-
-        {/* STEP 2: 6-DIGIT OTP VERIFICATION */}
-        {step === 'otp' && (
-          <div className="space-y-6 animate-fadeIn">
-            <div className="text-center">
-              <div className="w-14 h-14 bg-[#FFF0D9] border-2 border-[#FFE39A] rounded-3xl mx-auto flex items-center justify-center text-[#7A5B0B] mb-3 shadow-inner">
-                <Shield className="w-7 h-7 text-[#F5C754]" />
-              </div>
-              <h2 className="text-2xl font-black font-display text-[#292B42]">
-                {authTab === 'signup' ? 'Verify Your Registration' : 'Verify Your Login'}
-              </h2>
-              <p className="text-xs text-[#525672] mt-1 max-w-sm mx-auto leading-relaxed font-medium">
-                Sent to: <strong className="text-[#292B42]">{email}</strong>
+              <h2 className="text-xl font-black font-display text-[#292B42]">Verify Your Email Ownership</h2>
+              <p className="text-xs text-[#525672] mt-1.5 max-w-sm mx-auto leading-relaxed font-medium">
+                We sent a verification link to <strong className="text-[#292B42]">{email}</strong>. Open your inbox, click the link, then press the button below to generate your Microsoft Authenticator QR code.
               </p>
             </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleVerifyOtp();
-              }}
-              className="space-y-4"
+            <button
+              type="button"
+              onClick={handleConfirmEmailVerified}
+              disabled={isLoading}
+              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-md hover:scale-102 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
             >
+              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : "I've Verified My Email — Set Up Authenticator →"}
+            </button>
+
+            <div className="flex items-center justify-between text-xs pt-2 border-t border-[#FFE39A]">
+              <button
+                type="button"
+                onClick={resetToMainAuth}
+                className="text-[#525672] hover:text-[#292B42] underline font-bold cursor-pointer"
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                disabled={isLoading}
+                onClick={async () => {
+                  clearFeedback();
+                  try {
+                    await resendEmailVerificationLink();
+                    setSuccessMessage('Verification link re-sent to your email inbox.');
+                  } catch (e: any) {
+                    setErrorMessage(e?.message || 'Please wait a moment before requesting another link.');
+                  }
+                }}
+                className="text-[#7A5B0B] font-black hover:underline cursor-pointer"
+              >
+                Re-send verification link
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 3: MICROSOFT AUTHENTICATOR QR ENROLLMENT */}
+        {step === 'totp_enroll' && (
+          <div className="space-y-5 animate-fadeIn">
+            <div className="text-center">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF0D9] border border-[#FFE39A] text-[11px] font-black text-[#7A5B0B] mb-2">
+                <QrCode className="w-3.5 h-3.5" />
+                <span>
+                  {isLegacyMigrationFlow
+                    ? 'Upgrade to Microsoft Authenticator'
+                    : isReenrollFlow
+                    ? 'Re-link Microsoft Authenticator'
+                    : 'Set Up Microsoft Authenticator'}
+                </span>
+                {enrollSecondsLeft > 0 && (
+                  <span className="ml-1 text-[#292B42]">• Expires in {formatTimer(enrollSecondsLeft)}</span>
+                )}
+              </div>
+              <h2 className="text-xl font-black font-display text-[#292B42]">Scan With Microsoft Authenticator</h2>
+              <p className="text-xs text-[#525672] mt-1 font-medium leading-relaxed">
+                Open <strong>Microsoft Authenticator</strong> → Tap <strong>+ (Add account)</strong> → Choose{' '}
+                <strong>Other account (Google, Facebook, etc.)</strong> → Scan this QR code.
+              </p>
+            </div>
+
+            {qrCodeDataUrl && (
+              <div className="flex flex-col items-center">
+                <div className="p-4 bg-white border-2 border-[#FFE39A] rounded-3xl shadow-md">
+                  <img
+                    src={qrCodeDataUrl}
+                    alt="Microsoft Authenticator Setup QR Code"
+                    className="w-48 h-48 rounded-xl"
+                  />
+                </div>
+                {manualEntryKey && (
+                  <div className="mt-2 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setShowManualKey((s) => !s)}
+                      className="text-[11px] font-bold text-[#7A5B0B] hover:underline cursor-pointer"
+                    >
+                      {showManualKey ? 'Hide manual setup key' : "Can't scan camera QR? Show manual setup key"}
+                    </button>
+                    {showManualKey && (
+                      <div className="mt-1.5 px-3 py-1.5 rounded-xl bg-[#FFF9EE] border border-[#FFE39A] font-mono text-[11px] font-bold text-[#292B42] select-all">
+                        {manualEntryKey}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <form onSubmit={handleVerifySetupCode} className="space-y-4">
               <div>
                 <label className="block text-center text-xs font-black uppercase tracking-wider text-[#292B42] mb-2">
-                  Enter 6-Digit Code
+                  Enter Current 6-Digit Setup Code
                 </label>
                 <input
                   type="text"
@@ -665,102 +1136,318 @@ export const WelcomePage: React.FC = () => {
                   required
                   maxLength={6}
                   placeholder="• • • • • •"
-                  value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
-                  className="w-full py-4 text-center tracking-[0.5em] font-mono text-2xl font-black bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] focus:outline-none focus:border-[#F5C754] shadow-inner"
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
+                  className="w-full py-3.5 text-center tracking-[0.5em] font-mono text-2xl font-black bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] focus:outline-none focus:border-[#F5C754] shadow-inner"
                 />
               </div>
 
               <button
                 type="submit"
-                disabled={isLoading || otpCode.length !== 6}
+                disabled={isLoading || totpCode.length !== 6}
                 className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:scale-102 disabled:opacity-40 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
               >
-                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify Code & Enter Sanctuary'}
+                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify Setup Code & Activate'}
               </button>
 
-              <div className="flex items-center justify-between text-xs text-[#525672] pt-3 border-t border-[#FFE39A] font-medium">
+              <div className="text-center">
                 <button
                   type="button"
-                  onClick={() => {
-                    setErrorMessage('');
-                    setSuccessMessage('');
-                    setStep('details');
+                  onClick={async () => {
+                    if (activeIdToken) {
+                      await fetch('/api/auth/totp/enroll/cancel', {
+                        method: 'POST',
+                        headers: { Authorization: `Bearer ${activeIdToken}` },
+                      }).catch(() => {});
+                    }
+                    resetToMainAuth();
                   }}
-                  className="hover:text-[#292B42] underline cursor-pointer font-bold"
+                  className="text-xs text-[#525672] hover:text-[#292B42] underline font-bold cursor-pointer"
                 >
-                  Change Email
-                </button>
-
-                <button
-                  type="button"
-                  disabled={cooldown > 0 || isLoading}
-                  onClick={() => handleSendOtp(email)}
-                  className="hover:text-[#7A5B0B] disabled:opacity-40 cursor-pointer font-black text-[#292B42]"
-                >
-                  {cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend Code'}
+                  Cancel Enrollment
                 </button>
               </div>
             </form>
           </div>
         )}
 
-        {/* STEP 3: GUARDIAN VERIFICATION */}
-        {step === 'guardian_otp' && (
-          <form onSubmit={handleVerifyGuardianOtp} className="space-y-5 animate-fadeIn">
+        {/* STEP 4: MANDATORY ONE-TIME RECOVERY CODES */}
+        {step === 'recovery_codes' && (
+          <div className="space-y-5 animate-fadeIn">
             <div className="text-center">
-              <div className="w-14 h-14 bg-[#FFF0D9] border-2 border-[#FFE39A] rounded-3xl mx-auto flex items-center justify-center text-[#7A5B0B] mb-3">
-                <Shield className="w-7 h-7 text-[#F5C754]" />
+              <div className="w-12 h-12 bg-[#FFF0D9] border-2 border-[#FFE39A] rounded-2xl mx-auto flex items-center justify-center mb-2">
+                <KeyRound className="w-6 h-6 text-[#7A5B0B]" />
               </div>
-              <h2 className="text-2xl font-black font-display text-[#292B42]">Guardian Verification</h2>
+              <h2 className="text-xl font-black font-display text-[#292B42]">Save Your Recovery Codes</h2>
+              <p className="text-xs text-[#525672] mt-1 font-medium leading-relaxed">
+                Each code works <strong>once</strong> to recover access if you lose your phone. They will not be shown again.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-4 rounded-2xl bg-[#FFFDF9] border-2 border-[#FFE39A] font-mono text-xs font-black text-[#292B42] text-center">
+              {recoveryCodes.map((code, i) => (
+                <div key={i} className="py-1.5 px-2 rounded-lg bg-[#FFF0D9]/60 border border-[#FFE39A]/80">
+                  {code}
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={handleCopyRecoveryCodes}
+                className="py-2.5 px-3 rounded-xl bg-white hover:bg-[#FFF9EE] border-2 border-[#FFE39A] text-xs font-black text-[#292B42] flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5 text-[#7A5B0B]" />
+                <span>{copiedCodes ? 'Copied!' : 'Copy Codes'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadRecoveryCodes}
+                className="py-2.5 px-3 rounded-xl bg-white hover:bg-[#FFF9EE] border-2 border-[#FFE39A] text-xs font-black text-[#292B42] flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-[#7A5B0B]" />
+                <span>Download .TXT</span>
+              </button>
+            </div>
+
+            <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-[#FFF0D9]/70 border border-[#FFE39A] text-xs text-[#292B42] font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={savedCodesConfirmed}
+                onChange={(e) => setSavedCodesConfirmed(e.target.checked)}
+                className="mt-0.5 rounded accent-[#F5C754] w-4 h-4 shrink-0"
+              />
+              <span>I have stored these recovery codes securely and understand each code is single-use.</span>
+            </label>
+
+            <button
+              type="button"
+              disabled={isLoading || !savedCodesConfirmed}
+              onClick={handleFinishWithSavedRecoveryCodes}
+              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm shadow-md hover:scale-102 disabled:opacity-40 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+            >
+              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Confirm & Enter Sanctuary →'}
+            </button>
+          </div>
+        )}
+
+        {/* RECOVERY CODE LOGIN */}
+        {step === 'recovery_code_login' && (
+          <form onSubmit={handleRecoveryCodeLogin} className="space-y-4 animate-fadeIn">
+            <button
+              type="button"
+              onClick={resetToMainAuth}
+              className="text-xs font-bold text-[#7A5B0B] hover:underline flex items-center gap-1 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Authenticator Login
+            </button>
+
+            <div>
+              <h2 className="text-xl font-black font-display text-[#292B42]">Log In With Recovery Code</h2>
               <p className="text-xs text-[#525672] mt-1 font-medium">
-                Enter the 6-digit code sent to <strong className="text-[#292B42]">{guardianEmail}</strong>.
+                Enter your registered email and one unused 12-character recovery code.
               </p>
             </div>
 
             <div>
-              <label className="block text-center text-xs font-black uppercase tracking-wider text-[#292B42] mb-2">
-                Enter Guardian Code
+              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                Registered Email
+              </label>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="your.email@example.com"
+                className="w-full px-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#FFE39A]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                One-Time Recovery Code
               </label>
               <input
                 type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
                 required
-                maxLength={6}
-                placeholder="• • • • • •"
-                value={otpCode}
-                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
-                className="w-full py-4 text-center tracking-[0.5em] font-mono text-2xl font-black bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] focus:outline-none focus:border-[#F5C754]"
+                value={recoveryCodeInput}
+                onChange={(e) => setRecoveryCodeInput(e.target.value.toUpperCase())}
+                placeholder="XXXX-XXXX-XXXX"
+                className="w-full px-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl font-mono text-base font-black text-center tracking-wider focus:outline-none focus:border-[#F5C754]"
               />
             </div>
 
             <button
               type="submit"
-              disabled={isLoading || otpCode.length !== 6}
-              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:scale-102 disabled:opacity-40 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+              disabled={isLoading}
+              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-md hover:scale-102 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
             >
-              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Confirm Guardian Consent & Enter'}
+              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify Recovery Code & Log In'}
+            </button>
+          </form>
+        )}
+
+        {/* LOST DEVICE RECOVERY (Verified Email + Password -> Re-enroll QR) */}
+        {step === 'lost_device_recovery' && (
+          <form onSubmit={handleLostDevicePasswordVerify} className="space-y-4 animate-fadeIn">
+            <button
+              type="button"
+              onClick={resetToMainAuth}
+              className="text-xs font-bold text-[#7A5B0B] hover:underline flex items-center gap-1 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Authenticator Login
             </button>
 
-            <div className="flex items-center justify-between text-xs text-[#525672] pt-3 border-t border-[#FFE39A] font-medium">
+            <div>
+              <h2 className="text-xl font-black font-display text-[#292B42]">Lost Authenticator Device Recovery</h2>
+              <p className="text-xs text-[#525672] mt-1 font-medium leading-relaxed">
+                Prove ownership using your verified email and account password (or reset your password via Firebase email link) to link a new Microsoft Authenticator device.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                Registered Email
+              </label>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="your.email@example.com"
+                className="w-full px-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-sm font-medium"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                Account Password
+              </label>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Enter your password"
+                className="w-full px-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-sm font-medium"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={isLoading}
+              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-md hover:scale-102 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+            >
+              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify Ownership & Re-link Authenticator'}
+            </button>
+
+            <div className="text-center pt-1">
               <button
                 type="button"
-                onClick={() => setStep('details')}
-                className="hover:text-[#292B42] underline cursor-pointer font-bold"
+                disabled={isLoading}
+                onClick={async () => {
+                  clearFeedback();
+                  if (!email.trim().includes('@')) {
+                    setErrorMessage('Enter your registered email first to receive a password reset link.');
+                    return;
+                  }
+                  try {
+                    await sendRecoveryPasswordReset(email.trim());
+                    setSuccessMessage('Password reset email requested. Check your inbox (if an email/password account exists).');
+                  } catch (e: any) {
+                    setErrorMessage(e?.message || 'Unable to send reset email.');
+                  }
+                }}
+                className="text-xs font-bold text-[#7A5B0B] hover:underline cursor-pointer"
               >
-                Edit Details
-              </button>
-              <button
-                type="button"
-                disabled={cooldown > 0 || isLoading}
-                onClick={() => handleSendOtp(guardianEmail, true)}
-                className="hover:text-[#7A5B0B] disabled:opacity-40 cursor-pointer font-black text-[#292B42]"
-              >
-                {cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend Guardian Code'}
+                Forgot password? Send Firebase email reset link
               </button>
             </div>
           </form>
+        )}
+
+        {/* TEMPORARY SAFE MIGRATION FOR EXISTING GOOGLE / EMAIL OTP USERS */}
+        {step === 'legacy_migration' && (
+          <div className="space-y-5 animate-fadeIn">
+            <button
+              type="button"
+              onClick={resetToMainAuth}
+              className="text-xs font-bold text-[#7A5B0B] hover:underline flex items-center gap-1 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Authenticator Login
+            </button>
+
+            <div>
+              <h2 className="text-xl font-black font-display text-[#292B42]">
+                Upgrade Existing Account to Microsoft Authenticator
+              </h2>
+              <p className="text-xs text-[#525672] mt-1 font-medium leading-relaxed">
+                This one-time upgrade verifies ownership of your existing SPASHTA account while preserving your Firebase UID, Clarity Bricks, mood history, and My City. Once upgraded, legacy login methods are disabled for your account.
+              </p>
+            </div>
+
+            {/* Existing Google Users */}
+            <div className="p-4 rounded-2xl bg-[#FFFDF9] border-2 border-[#FFE39A] space-y-3">
+              <div className="text-xs font-black uppercase tracking-wider text-[#292B42]">
+                Option 1: Existing Google Sign-In Account
+              </div>
+              <button
+                type="button"
+                disabled={isLoading}
+                onClick={handleLegacyGoogleMigration}
+                className="w-full py-3 px-4 rounded-xl bg-white hover:bg-[#FFF9EE] border-2 border-[#FFE39A] text-xs font-black text-[#292B42] flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <span>Verify Google Account &amp; Enroll Authenticator</span>}
+              </button>
+            </div>
+
+            {/* Existing Email OTP Users */}
+            <div className="p-4 rounded-2xl bg-[#FFFDF9] border-2 border-[#FFE39A] space-y-3">
+              <div className="text-xs font-black uppercase tracking-wider text-[#292B42]">
+                Option 2: Existing Email OTP Account
+              </div>
+              {!migrationOtpSent ? (
+                <form onSubmit={handleSendLegacyMigrationOtp} className="space-y-2.5">
+                  <input
+                    type="email"
+                    required
+                    value={migrationEmail}
+                    onChange={(e) => setMigrationEmail(e.target.value)}
+                    placeholder="Existing registered email"
+                    className="w-full px-3.5 py-2.5 bg-white border-2 border-[#FFE39A] rounded-xl text-xs font-medium"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isLoading}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#FFF0D9] hover:bg-[#FFE39A] border border-[#F5C754] text-xs font-black text-[#292B42] cursor-pointer"
+                  >
+                    Send One-Time Migration Code
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleVerifyLegacyMigrationOtp} className="space-y-2.5">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    value={migrationOtpCode}
+                    onChange={(e) => setMigrationOtpCode(e.target.value.replace(/\D/g, ''))}
+                    placeholder="6-digit migration code"
+                    className="w-full py-2.5 text-center font-mono text-lg font-black bg-white border-2 border-[#FFE39A] rounded-xl"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isLoading || migrationOtpCode.length !== 6}
+                    className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] border border-[#F5C754] text-xs font-black text-[#292B42] cursor-pointer"
+                  >
+                    Verify &amp; Proceed to Authenticator QR Setup
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
         )}
 
         {/* Disclaimer Notice */}

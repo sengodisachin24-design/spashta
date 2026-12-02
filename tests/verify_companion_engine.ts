@@ -154,38 +154,38 @@ async function runTests() {
     failed++;
   }
 
-  // TEST 7: OTP Request validation
-  console.log('\n[TEST 7] Testing Email OTP Request Validation...');
-  const resOtpInvalid = await makeRequest('/api/otp/send', 'POST', {
+  // TEST 7: Authenticator Login Input Validation & Legacy Email OTP Removal
+  console.log('\n[TEST 7] Testing TOTP Login Input Validation & Legacy OTP Removal...');
+  const resTotpInvalid = await makeRequest('/api/auth/totp/login', 'POST', {
     email: 'not-an-email',
-    mode: 'login',
+    code: '123456',
   });
-  if (resOtpInvalid.status === 400) {
-    console.log('✅ PASS: Invalid email address rejected with 400 Bad Request.');
-    passed++;
-  } else {
-    console.error('❌ FAIL: Expected 400 for invalid email, got:', resOtpInvalid);
-    failed++;
-  }
-
-  // TEST 8: Zero OTP Exposure in API Responses
-  console.log('\n[TEST 8] Testing Zero OTP Exposure in API Responses...');
-  const resSendOtp = await makeRequest('/api/otp/send', 'POST', {
+  const resOldOtpRemoved = await makeRequest('/api/otp/send', 'POST', {
     email: 'privacy.test@example.com',
     mode: 'register',
   });
-  const hasExposedCode =
-    'devCode' in (resSendOtp.body || {}) ||
-    'devNote' in (resSendOtp.body || {}) ||
-    'code' in (resSendOtp.body || {}) ||
-    'otp' in (resSendOtp.body || {}) ||
-    JSON.stringify(resSendOtp.body || {}).includes('Verification code:');
-
-  if (resSendOtp.status === 200 && !hasExposedCode) {
-    console.log('✅ PASS: API response strictly protects OTP secret and never exposes codes to browser.');
+  if (resTotpInvalid.status === 400 && resOldOtpRemoved.status === 404) {
+    console.log('✅ PASS: TOTP login rejects malformed email (400) and legacy /api/otp/send is removed (404).');
     passed++;
   } else {
-    console.error('❌ FAIL: OTP secret leaked in API response:', resSendOtp.body);
+    console.error('❌ FAIL: Expected 400 + 404, got:', resTotpInvalid.status, resOldOtpRemoved.status);
+    failed++;
+  }
+
+  // TEST 8: Auth Status Never Exposes Secrets & Fails Closed When Admin Key Is Missing
+  console.log('\n[TEST 8] Testing /api/auth/status Zero Secret Leakage...');
+  const resAuthStatus = await makeRequest('/api/auth/status', 'GET');
+  const statusStr = JSON.stringify(resAuthStatus.body || {});
+  const hasLeakedSecret =
+    statusStr.includes('BEGIN PRIVATE KEY') ||
+    'devCode' in (resAuthStatus.body || {}) ||
+    'secret' in (resAuthStatus.body || {});
+
+  if (resAuthStatus.status === 200 && !hasLeakedSecret) {
+    console.log('✅ PASS: Auth readiness status protects private keys and exposes zero secrets.');
+    passed++;
+  } else {
+    console.error('❌ FAIL: Unexpected /api/auth/status payload:', resAuthStatus);
     failed++;
   }
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   User,
   Shield,
@@ -13,8 +13,11 @@ import {
   Brain,
   Languages,
   Plus,
+  Smartphone,
+  KeyRound,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { auth } from '../firebase';
 
 export const ProfilePage: React.FC = () => {
   const {
@@ -33,6 +36,68 @@ export const ProfilePage: React.FC = () => {
   } = useApp();
 
   const [newFactInput, setNewFactInput] = useState('');
+  const [totpStatus, setTotpStatus] = useState<{ totpEnabled: boolean; recoveryCodesRemaining: number } | null>(null);
+  const [regenCodeInput, setRegenCodeInput] = useState('');
+  const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[] | null>(null);
+  const [secMessage, setSecMessage] = useState<string | null>(null);
+  const [secError, setSecError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const fbUser = auth.currentUser;
+    if (!fbUser) return;
+    fbUser
+      .getIdToken()
+      .then((tok) =>
+        fetch('/api/auth/session-status', {
+          headers: { Authorization: `Bearer ${tok}` },
+        })
+      )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) {
+          setTotpStatus({
+            totpEnabled: Boolean(d.totpEnabled),
+            recoveryCodesRemaining: Number(d.recoveryCodesRemaining || 0),
+          });
+        }
+      })
+      .catch(() => {});
+  }, [user?.id]);
+
+  const handleRegenerateRecoveryCodes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSecError(null);
+    setSecMessage(null);
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      setSecError('Please sign in again to manage security settings.');
+      return;
+    }
+    try {
+      const tok = await fbUser.getIdToken();
+      const res = await fetch('/api/auth/totp/recovery-codes/regenerate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tok}`,
+        },
+        body: JSON.stringify({ code: regenCodeInput.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSecError(data.error || 'Could not regenerate recovery codes.');
+        return;
+      }
+      setNewRecoveryCodes(data.recoveryCodes || []);
+      setTotpStatus((prev) =>
+        prev ? { ...prev, recoveryCodesRemaining: (data.recoveryCodes || []).length } : prev
+      );
+      setRegenCodeInput('');
+      setSecMessage('New recovery codes generated. Previous codes are now invalid — save these safely!');
+    } catch {
+      setSecError('Network error while regenerating recovery codes.');
+    }
+  };
 
   if (!user) {
     return (
@@ -326,6 +391,65 @@ export const ProfilePage: React.FC = () => {
             >
               Clear All Stored Memories
             </button>
+          </div>
+        )}
+      </div>
+
+      {/* MICROSOFT AUTHENTICATOR SECURITY */}
+      <div className="bg-white border-2 border-[#FFE39A] rounded-3xl p-6 space-y-4 shadow-sm">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <h3 className="font-display font-black text-sm text-[#292B42] flex items-center gap-2">
+            <Smartphone className="w-4 h-4 text-[#7A5B0B]" />
+            <span>Microsoft Authenticator Security</span>
+          </h3>
+          {totpStatus?.totpEnabled && (
+            <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+              Active • {totpStatus.recoveryCodesRemaining} Recovery Codes Left
+            </span>
+          )}
+        </div>
+        <p className="text-xs text-[#525672] leading-relaxed font-medium">
+          Your sanctuary uses time-based 6-digit Microsoft Authenticator verification. Enter your current Authenticator code below if you need to issue a fresh batch of one-time recovery codes.
+        </p>
+
+        {secError && (
+          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold">
+            {secError}
+          </div>
+        )}
+        {secMessage && (
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-semibold">
+            {secMessage}
+          </div>
+        )}
+
+        <form onSubmit={handleRegenerateRecoveryCodes} className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            inputMode="numeric"
+            maxLength={6}
+            value={regenCodeInput}
+            onChange={(e) => setRegenCodeInput(e.target.value.replace(/\D/g, ''))}
+            placeholder="6-digit Authenticator code"
+            className="w-48 px-3.5 py-2 rounded-xl border-2 border-[#FFE39A] text-xs font-mono font-bold text-center bg-[#FFFDF9]"
+          />
+          <button
+            type="submit"
+            disabled={regenCodeInput.length !== 6}
+            className="px-4 py-2 rounded-xl bg-[#FFF0D9] hover:bg-[#FFE39A] border border-[#F5C754] text-xs font-black text-[#292B42] disabled:opacity-40 cursor-pointer flex items-center gap-1.5"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-[#7A5B0B]" />
+            <span>Regenerate Recovery Codes</span>
+          </button>
+        </form>
+
+        {newRecoveryCodes && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 rounded-2xl bg-[#FFFDF9] border border-[#FFE39A] font-mono text-[11px] font-bold text-center">
+            {newRecoveryCodes.map((c, idx) => (
+              <div key={idx} className="py-1 px-2 bg-[#FFF0D9]/60 rounded-lg">
+                {c}
+              </div>
+            ))}
           </div>
         )}
       </div>

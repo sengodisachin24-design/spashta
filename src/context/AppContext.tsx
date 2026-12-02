@@ -4,6 +4,11 @@ import {
   onAuthStateChanged,
   signInWithPopup,
   signInWithCustomToken,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  updateProfile,
   signOut,
   User as FirebaseUser,
 } from 'firebase/auth';
@@ -42,8 +47,8 @@ import {
 } from '../types';
 import { soundEngine, playBrickEarnedSound } from '../utils/soundEngine';
 
-export interface GoogleSignInOutcome {
-  isNewUser: boolean;
+export interface MigrationSignInOutcome {
+  idToken: string;
   email: string;
   displayName: string;
   uid: string;
@@ -60,8 +65,25 @@ interface AppContextType {
   user: UserProfile | null;
   firebaseUser: FirebaseUser | null;
   isAuthReady: boolean;
-  signInWithGoogle: () => Promise<GoogleSignInOutcome>;
-  signInWithEmailOtp: (customToken?: string | null, fallbackProfile?: Partial<UserProfile>) => Promise<void>;
+  setAuthFlowLocked: (locked: boolean) => void;
+  signUpWithEmailPassword: (
+    email: string,
+    password: string,
+    fullName: string
+  ) => Promise<{ uid: string; email: string }>;
+  resendEmailVerificationLink: () => Promise<void>;
+  refreshAndCheckEmailVerified: () => Promise<{ emailVerified: boolean; idToken: string | null }>;
+  signInWithPasswordForRecovery: (
+    email: string,
+    password: string
+  ) => Promise<{ emailVerified: boolean; idToken: string; uid: string }>;
+  sendRecoveryPasswordReset: (email: string) => Promise<void>;
+  signInWithGoogleForMigration: () => Promise<MigrationSignInOutcome>;
+  signInWithMigrationToken: (customToken: string) => Promise<string>;
+  completeTotpSession: (
+    customToken: string,
+    fallbackProfile?: Partial<UserProfile>
+  ) => Promise<void>;
   registerUser: (profile: Partial<UserProfile>) => Promise<void>;
   updateUserPreferences: (prefs: Partial<UserProfile['preferences']>) => void;
   logout: () => Promise<void>;
@@ -177,6 +199,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isAuthReady, setIsAuthReady] = useState(false);
 
   const firestoreUserReadyRef = useRef<string | null>(null);
+  // Prevents premature auto-redirect while user is mid-signup, enrolling TOTP, or saving recovery codes
+  const authFlowLockRef = useRef<boolean>(false);
+  const setAuthFlowLocked = (locked: boolean) => {
+    authFlowLockRef.current = locked;
+  };
 
   // User Profile
   const [user, setUser] = useState<UserProfile | null>(() => {
@@ -498,12 +525,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }
 
-  // Firebase Auth listener
+  // Firebase Auth listener — strictly checks email verification AND TOTP enrollment before entering workspace
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       if (fbUser) {
+        if (authFlowLockRef.current) {
+          setIsAuthReady(true);
+          return;
+        }
         try {
+          if (!fbUser.emailVerified) {
+            firestoreUserReadyRef.current = null;
+            setIsAuthReady(true);
+            return;
+          }
+
+          const idToken = await fbUser.getIdToken();
+          const statusRes = await fetch('/api/auth/session-status', {
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+          if (!statusRes.ok) {
+            firestoreUserReadyRef.current = null;
+            setIsAuthReady(true);
+            return;
+          }
+          const sessionStatus = await statusRes.json().catch(() => ({}));
+          if (!sessionStatus.totpEnabled) {
+            firestoreUserReadyRef.current = null;
+            setIsAuthReady(true);
+            return;
+          }
+
           const exists = await loadUserWorkspaceFromFirestore(fbUser.uid);
           if (exists) {
             setCurrentRoute((prev) => (prev === 'welcome' ? 'dashboard' : prev));
@@ -741,44 +794,106 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Google Sign-In
-  const signInWithGoogle = async (): Promise<GoogleSignInOutcome> => {
+  // Step 1: Firebase Email/Password Registration + Built-in Email Verification Link
+  const signUpWithEmailPassword = async (
+    email: string,
+    password: string,
+    fullName: string
+  ): Promise<{ uid: string; email: string }> => {
+    authFlowLockRef.current = true;
+    const cred = await createUserWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+    if (fullName.trim()) {
+      await updateProfile(cred.user, { displayName: fullName.trim() });
+    }
+    await sendEmailVerification(cred.user);
+    return {
+      uid: cred.user.uid,
+      email: cred.user.email || email.trim().toLowerCase(),
+    };
+  };
+
+  const resendEmailVerificationLink = async () => {
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      throw new Error('No pending registration session found. Please enter your details again.');
+    }
+    await sendEmailVerification(fbUser);
+  };
+
+  const refreshAndCheckEmailVerified = async (): Promise<{
+    emailVerified: boolean;
+    idToken: string | null;
+  }> => {
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      throw new Error('Session expired. Please register or sign in again.');
+    }
+    await fbUser.reload();
+    const refreshedUser = auth.currentUser;
+    if (!refreshedUser || !refreshedUser.emailVerified) {
+      return { emailVerified: false, idToken: null };
+    }
+    const idToken = await refreshedUser.getIdToken(true);
+    return { emailVerified: true, idToken };
+  };
+
+  const signInWithPasswordForRecovery = async (
+    email: string,
+    password: string
+  ): Promise<{ emailVerified: boolean; idToken: string; uid: string }> => {
+    authFlowLockRef.current = true;
+    const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+    await cred.user.reload();
+    const idToken = await cred.user.getIdToken(true);
+    return {
+      emailVerified: cred.user.emailVerified,
+      idToken,
+      uid: cred.user.uid,
+    };
+  };
+
+  const sendRecoveryPasswordReset = async (email: string) => {
+    await sendPasswordResetEmail(auth, email.trim().toLowerCase());
+  };
+
+  // Temporary Legacy Migration Sign-In (ONLY inside dedicated migration flow for existing un-migrated Google users)
+  const signInWithGoogleForMigration = async (): Promise<MigrationSignInOutcome> => {
+    authFlowLockRef.current = true;
     const cred = await signInWithPopup(auth, googleProvider);
     const fbUser = cred.user;
-
-    const exists = await loadUserWorkspaceFromFirestore(fbUser.uid);
-    if (exists) {
-      navigateTo('dashboard');
-      return {
-        isNewUser: false,
-        email: fbUser.email || '',
-        displayName: fbUser.displayName || 'Traveler',
-        uid: fbUser.uid,
-      };
-    }
-
+    const idToken = await fbUser.getIdToken(true);
     return {
-      isNewUser: true,
+      idToken,
       email: fbUser.email || '',
-      displayName: fbUser.displayName || '',
+      displayName: fbUser.displayName || 'Traveler',
       uid: fbUser.uid,
     };
   };
 
-  // Email OTP Sign-in via Custom Token
-  const signInWithEmailOtp = async (customToken?: string | null, fallbackProfile?: Partial<UserProfile>) => {
-    if (customToken) {
-      const cred = await signInWithCustomToken(auth, customToken);
-      const fbUser = cred.user;
-      const exists = await loadUserWorkspaceFromFirestore(fbUser.uid);
-      if (!exists && fallbackProfile) {
-        await registerUser(fallbackProfile);
-      } else {
-        navigateTo('dashboard');
-      }
-    } else if (fallbackProfile) {
-      // Development mode fallback when custom token signing is pending service account
+  const signInWithMigrationToken = async (customToken: string): Promise<string> => {
+    authFlowLockRef.current = true;
+    const cred = await signInWithCustomToken(auth, customToken);
+    return cred.user.getIdToken(true);
+  };
+
+  // Complete authenticated Firebase session strictly via verified backend Custom Token (zero fallback bypass)
+  const completeTotpSession = async (
+    customToken: string,
+    fallbackProfile?: Partial<UserProfile>
+  ) => {
+    if (!customToken) {
+      throw new Error(
+        'Backend did not return a verified Firebase authentication token. Ensure Firebase Admin credentials are configured.'
+      );
+    }
+    authFlowLockRef.current = false;
+    const cred = await signInWithCustomToken(auth, customToken);
+    const fbUser = cred.user;
+    const exists = await loadUserWorkspaceFromFirestore(fbUser.uid);
+    if (!exists && fallbackProfile) {
       await registerUser(fallbackProfile);
+    } else {
+      navigateTo('dashboard');
     }
   };
 
@@ -838,6 +953,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const logout = async () => {
+    authFlowLockRef.current = false;
     try {
       await signOut(auth);
     } catch {
@@ -1382,8 +1498,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         user,
         firebaseUser,
         isAuthReady,
-        signInWithGoogle,
-        signInWithEmailOtp,
+        setAuthFlowLocked,
+        signUpWithEmailPassword,
+        resendEmailVerificationLink,
+        refreshAndCheckEmailVerified,
+        signInWithPasswordForRecovery,
+        sendRecoveryPasswordReset,
+        signInWithGoogleForMigration,
+        signInWithMigrationToken,
+        completeTotpSession,
         registerUser,
         updateUserPreferences,
         logout,
