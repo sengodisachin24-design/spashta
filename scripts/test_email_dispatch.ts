@@ -4,7 +4,11 @@ dotenv.config();
 import nodemailer from 'nodemailer';
 
 async function main() {
-  const targetEmail = process.argv[2] || 'sengodi.sachin24@gmail.com';
+  const targetEmail = process.argv[2];
+  if (!targetEmail || !targetEmail.includes('@')) {
+    console.error('Usage: npx tsx scripts/test_email_dispatch.ts <recipient-email>');
+    process.exit(1);
+  }
   console.log(`\n======================================================`);
   console.log(`[SPASHTA] Testing Real Email Dispatch to: ${targetEmail}`);
   console.log(`======================================================\n`);

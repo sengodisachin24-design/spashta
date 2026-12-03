@@ -11,7 +11,6 @@ import {
   Eye,
   RotateCcw,
   Brain,
-  Languages,
   Plus,
   Smartphone,
   KeyRound,
@@ -265,34 +264,7 @@ export const ProfilePage: React.FC = () => {
           />
         </div>
 
-        {/* 4. Preferred Language */}
-        <div className="flex items-start justify-between gap-4 py-3 border-b border-[#FFE39A]">
-          <div>
-            <div className="text-xs font-black text-[#292B42] flex items-center gap-1.5">
-              <Languages className="w-3.5 h-3.5 text-[#3B82F6]" />
-              <span>Preferred Companion Language</span>
-            </div>
-            <p className="text-[11px] text-[#525672] mt-0.5 leading-relaxed max-w-lg font-medium">
-              Choose your natural conversation style. Spashta fluently supports English, Tamil, and Tanglish.
-            </p>
-          </div>
-          <select
-            value={user.preferences.preferredLanguage || 'auto'}
-            onChange={(e) =>
-              updateUserPreferences({
-                preferredLanguage: e.target.value as 'en' | 'ta' | 'tanglish' | 'auto',
-              })
-            }
-            className="px-3 py-1.5 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-xl text-xs font-bold text-[#292B42] focus:outline-none focus:border-[#F5C754] cursor-pointer"
-          >
-            <option value="auto">Auto-Detect</option>
-            <option value="en">English</option>
-            <option value="tanglish">Tanglish (Tamil in English)</option>
-            <option value="ta">Tamil (தமிழ்)</option>
-          </select>
-        </div>
-
-        {/* 5. Ambient Audio Auto-mute */}
+        {/* 4. Ambient Audio Auto-mute */}
         <div className="flex items-start justify-between gap-4 py-3">
           <div>
             <div className="text-xs font-black text-[#292B42] flex items-center gap-1.5">

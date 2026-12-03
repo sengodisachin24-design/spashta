@@ -1,7 +1,21 @@
 process.env.TEST_MOCK_DISPATCH = 'true';
 
 import express from 'express';
-import { apiRouter, getSystemInstructionForMode, ANTI_REPETITION_DIRECTIVE } from '../server/api.js';
+import {
+  apiRouter,
+  getSystemInstructionForMode,
+  ANTI_REPETITION_DIRECTIVE,
+  getGeminiModels,
+  buildConversationContents,
+} from '../server/api.js';
+import {
+  normalizeHydratedMessages,
+  buildApiHistoryForTurn,
+  applyCompletedTurn,
+  mergePersistedAndFailedLocalMessages,
+  isAccidentalBurstSubmit,
+  createUniqueId,
+} from '../src/utils/chatHelpers.js';
 
 async function runTests() {
   console.log('--- STARTING SPASHTA EMOTIONALLY INTELLIGENT COMPANION TESTS ---');
@@ -24,15 +38,17 @@ async function runTests() {
 
   // TEST 0B: Contextual Prompt Generation with Memory & Language
   console.log('\n[TEST 0B] Testing Dynamic System Prompt Injection...');
-  const prompt = getSystemInstructionForMode('friend', 'Priya', false, ['Studying CSE', 'Loves filter coffee'], 'tanglish');
+  const prompt = getSystemInstructionForMode('friend', 'Priya', false, ['Studying CSE', 'Loves coffee'], 'English');
   if (
     prompt.includes('User Name: Priya') &&
     prompt.includes('USER REMEMBERED CONTEXT') &&
     prompt.includes('Studying CSE') &&
-    prompt.includes('USER PREFERRED LANGUAGE: Respond predominantly in tanglish') &&
-    prompt.includes('FRIEND MODE')
+    prompt.includes('USER PREFERRED LANGUAGE: Respond predominantly in English') &&
+    prompt.includes('FRIEND MODE') &&
+    !prompt.includes('Tamil') &&
+    !prompt.includes('Tanglish')
   ) {
-    console.log('✅ PASS: System prompt accurately injects user name, long-term memory facts, and preferred language.');
+    console.log('✅ PASS: System prompt accurately injects user name and long-term memory facts.');
     passed++;
   } else {
     console.error('❌ FAIL: Dynamic prompt injection incomplete:', prompt);
@@ -78,19 +94,29 @@ async function runTests() {
     failed++;
   }
 
-  // TEST 2: Minor Allowed in Friend Mode
-  console.log('\n[TEST 2] Testing Minor Allowed in Friend Mode...');
+  // TEST 2: Minor Allowed in Friend Mode & Sanitized Error Message
+  console.log('\n[TEST 2] Testing Minor Allowed in Friend Mode & Error Sanitization...');
   const resMinorFriend = await makeRequest('/api/chat', 'POST', {
-    message: 'Dei, how was your day?',
+    message: 'How was your day?',
     mode: 'friend',
     isMinor: true,
   });
-  // Since GEMINI_API_KEY may not be set or network offline in test runner, it should either return 503/502 (Gemini unconfigured/network unreachable) or 200, NOT 403!
-  if (resMinorFriend.status === 200 || resMinorFriend.status === 503 || resMinorFriend.status === 502) {
-    console.log(`✅ PASS: Minor can access Friend Mode (Status: ${resMinorFriend.status}).`);
+  const friendBodyStr = JSON.stringify(resMinorFriend.body || {});
+  const noRawApiLeak =
+    !friendBodyStr.includes('API_KEY_INVALID') &&
+    !friendBodyStr.includes('type.googleapis.com') &&
+    !friendBodyStr.includes('AIza') &&
+    !friendBodyStr.includes('AQ.');
+  if (
+    (resMinorFriend.status === 200 || resMinorFriend.status === 503 || resMinorFriend.status === 502) &&
+    noRawApiLeak &&
+    (resMinorFriend.status === 200 ||
+      resMinorFriend.body.error === "Spashy couldn't connect right now. Please try again.")
+  ) {
+    console.log(`✅ PASS: Minor can access Friend Mode cleanly (Status: ${resMinorFriend.status}).`);
     passed++;
   } else {
-    console.error('❌ FAIL: Unexpected status for Minor in Friend Mode:', resMinorFriend);
+    console.error('❌ FAIL: Unexpected status or leaked error for Minor in Friend Mode:', resMinorFriend);
     failed++;
   }
 
@@ -186,6 +212,183 @@ async function runTests() {
     passed++;
   } else {
     console.error('❌ FAIL: Unexpected /api/auth/status payload:', resAuthStatus);
+    failed++;
+  }
+
+  // TEST 9: Chat Health & Bounded Supported Model Selection
+  console.log('\n[TEST 9] Testing /api/chat/health & Valid Flash Model Selection...');
+  const resChatHealth = await makeRequest('/api/chat/health', 'GET');
+  const chatHealthStr = JSON.stringify(resChatHealth.body || {});
+  const models = getGeminiModels();
+  const hasValidModels =
+    models.length >= 2 &&
+    models.length <= 6 &&
+    models[0].includes('flash') &&
+    models.includes('gemma-4-26b-a4b-it') &&
+    !models.includes('gemini-2.0-flash') &&
+    !models.includes('gemini-4-hydrogen');
+  const noHealthKeyLeak = !chatHealthStr.includes('AQ.') && !chatHealthStr.includes('AIza');
+  if (
+    resChatHealth.status === 200 &&
+    typeof resChatHealth.body.geminiConfigured === 'boolean' &&
+    hasValidModels &&
+    noHealthKeyLeak
+  ) {
+    console.log(`✅ PASS: /api/chat/health configured=${resChatHealth.body.geminiConfigured} primaryModel=${resChatHealth.body.primaryModel}`);
+    passed++;
+  } else {
+    console.error('❌ FAIL: Unexpected /api/chat/health or model list:', resChatHealth, models);
+    failed++;
+  }
+
+  // TEST 10: Chat Lifecycle, Reload Recovery, Duplicate Protection, & Clean History
+  console.log('\n[TEST 10] Testing Chat Helpers, Reload Normalization, & Idempotency...');
+  const reqId = createUniqueId('req');
+  const usr1Id = createUniqueId('usr');
+  const usr2Id = createUniqueId('usr');
+  const hydrated = normalizeHydratedMessages([
+    {
+      id: usr1Id,
+      sender: 'user',
+      text: 'I am bored',
+      timestamp: '2026-12-03T10:00:00Z',
+      formattedTime: '10:00 AM',
+      mode: 'friend',
+      status: 'generating',
+    },
+    {
+      id: 'bot_1',
+      sender: 'spashta',
+      text: 'Let us play!',
+      timestamp: '2026-12-03T10:00:05Z',
+      formattedTime: '10:00 AM',
+      mode: 'friend',
+      status: 'completed',
+    },
+    {
+      id: usr2Id,
+      sender: 'user',
+      text: 'lets play a game',
+      timestamp: '2026-12-03T10:00:10Z',
+      formattedTime: '10:00 AM',
+      mode: 'friend',
+      status: 'sending',
+    },
+  ]);
+
+  const botReplyForUsr2 = {
+    id: 'bot_2',
+    requestId: reqId,
+    conversationId: 'conv_1',
+    sender: 'spashta' as const,
+    text: 'How about 20 Questions or Would You Rather?',
+    timestamp: '2026-12-03T10:00:15Z',
+    formattedTime: '10:00 AM',
+    mode: 'friend' as const,
+    status: 'completed' as const,
+  };
+  const completedOnce = applyCompletedTurn(hydrated, usr2Id, botReplyForUsr2);
+  const completedTwice = applyCompletedTurn(completedOnce, usr2Id, botReplyForUsr2);
+  const apiHist = buildApiHistoryForTurn(
+    [
+      ...completedTwice,
+      {
+        id: 'usr_failed',
+        sender: 'user',
+        text: 'broken prompt',
+        timestamp: '2026-12-03T10:00:20Z',
+        formattedTime: '10:00 AM',
+        mode: 'friend',
+        status: 'failed',
+        error: true,
+      },
+      {
+        id: 'usr_next',
+        sender: 'user',
+        text: '20 Questions!',
+        timestamp: '2026-12-03T10:00:25Z',
+        formattedTime: '10:00 AM',
+        mode: 'friend',
+        status: 'sending',
+      },
+    ],
+    'usr_next'
+  );
+  const merged = mergePersistedAndFailedLocalMessages(
+    completedOnce.filter((m) => m.status === 'completed'),
+    [
+      {
+        id: 'usr_retryable',
+        conversationId: 'conv_1',
+        sender: 'user',
+        text: 'retry me',
+        timestamp: '2026-12-03T10:00:30Z',
+        formattedTime: '10:00 AM',
+        mode: 'friend',
+        status: 'failed',
+        error: true,
+      },
+      {
+        id: 'usr_other_conv',
+        conversationId: 'conv_other',
+        sender: 'user',
+        text: 'wrong conv',
+        timestamp: '2026-12-03T10:00:31Z',
+        formattedTime: '10:00 AM',
+        mode: 'friend',
+        status: 'failed',
+        error: true,
+      },
+    ],
+    'conv_1'
+  );
+
+  const burstBlocked = isAccidentalBurstSubmit({ text: 'hi', at: 1000 }, 'hi', 1100);
+  const intentionalRepeatAllowed = !isAccidentalBurstSubmit({ text: 'hi', at: 1000 }, 'hi', 1500);
+
+  if (
+    hydrated[0].status === 'failed' &&
+    hydrated[2].status === 'failed' &&
+    completedTwice.length === completedOnce.length &&
+    completedOnce.filter((m) => m.id === usr2Id)[0].status === 'completed' &&
+    !apiHist.some((h) => h.parts === 'broken prompt') &&
+    apiHist.some((h) => h.parts === 'How about 20 Questions or Would You Rather?') &&
+    merged.some((m) => m.id === 'usr_retryable') &&
+    !merged.some((m) => m.id === 'usr_other_conv') &&
+    burstBlocked &&
+    intentionalRepeatAllowed
+  ) {
+    console.log('✅ PASS: Queue idempotency, reload recovery, duplicate-burst vs intentional-repeat, and clean history passed.');
+    passed++;
+  } else {
+    console.error('❌ FAIL: Chat helper invariants failed:', { hydrated, completedOnce, apiHist, merged });
+    failed++;
+  }
+
+  // TEST 11: Interactive Games, News Honesty & Gemini Contents Normalization
+  console.log('\n[TEST 11] Testing Interactive Game / Live News Directives & Turn Normalization...');
+  const normalizedContents = buildConversationContents(
+    [
+      { role: 'model', parts: 'Welcome banner!' },
+      { role: 'user', parts: 'First line' },
+      { role: 'user', parts: 'Second user line' },
+      { role: 'model', parts: 'Reply!' },
+    ],
+    'Next question'
+  );
+  if (
+    ANTI_REPETITION_DIRECTIVE.includes('Would You Rather, 20 Questions, Guess the Word, or Truth or Dare') &&
+    ANTI_REPETITION_DIRECTIVE.includes('Never invent current news headlines') &&
+    normalizedContents.length === 3 &&
+    normalizedContents[0].role === 'user' &&
+    normalizedContents[0].parts[0].text === 'First line\n\nSecond user line' &&
+    normalizedContents[1].role === 'model' &&
+    normalizedContents[2].role === 'user'
+  ) {
+    console.log('✅ PASS: Game/news directives and strictly alternating Gemini contents verified.');
+    passed++;
+  } else {
+    console.error('❌ FAIL: Prompt directives or contents normalization invalid:', normalizedContents);
     failed++;
   }
 

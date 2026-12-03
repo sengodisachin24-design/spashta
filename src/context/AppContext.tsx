@@ -46,6 +46,14 @@ import {
   ConversationMeta,
 } from '../types';
 import { soundEngine, playBrickEarnedSound } from '../utils/soundEngine';
+import {
+  applyCompletedTurn,
+  buildApiHistoryForTurn,
+  createUniqueId,
+  mergePersistedAndFailedLocalMessages,
+  normalizeHydratedMessages,
+  updateMessageStatus,
+} from '../utils/chatHelpers';
 
 export interface MigrationSignInOutcome {
   idToken: string;
@@ -95,7 +103,7 @@ interface AppContextType {
   removeRememberedFact: (index: number) => Promise<void>;
   clearRememberedContext: () => Promise<void>;
   toggleAutoMoodTracking: (enabled: boolean) => Promise<void>;
-  setPreferredLanguage: (lang: 'en' | 'ta' | 'tanglish' | 'auto') => Promise<void>;
+  setPreferredLanguage: (lang: string) => Promise<void>;
 
   // Companion Modes & Conversations
   companionMode: CompanionMode;
@@ -109,6 +117,7 @@ interface AppContextType {
   // Chat
   messages: ChatMessage[];
   sendMessage: (text: string) => Promise<void>;
+  retryMessage: (messageId: string) => Promise<void>;
   retryLastMessage: () => Promise<void>;
   clearChat: () => void;
   isAiTyping: boolean;
@@ -182,14 +191,30 @@ function createWelcomeMessage(mode: CompanionMode = 'friend', userName = 'friend
   }
 
   return {
-    id: 'msg_welcome_' + now.getTime(),
+    id: createUniqueId('msg_welcome'),
     sender: 'spashta',
     text,
     timestamp: now.toISOString(),
     formattedTime: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     mode,
+    status: 'completed',
     reactions: ['✨', '💛'],
   };
+}
+
+interface ChatQueueJob {
+  requestId: string;
+  userMsgId: string;
+  convId: string;
+  mode: CompanionMode;
+  text: string;
+  userName: string;
+  isMinor: boolean;
+  rememberedContext: string[];
+  preferredLanguage: string;
+  houseName: string;
+  houseStage: string;
+  totalBricksEarnedSnapshot: number;
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -253,8 +278,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const saved = localStorage.getItem(STORAGE_KEY + '_chat');
     if (saved) {
       try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        const parsed = normalizeHydratedMessages(JSON.parse(saved));
+        if (parsed.length > 0) return parsed;
       } catch {
         // fallback
       }
@@ -262,10 +287,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return [createWelcomeMessage('friend')];
   });
 
-  const [isAiTyping, setIsAiTyping] = useState(false);
+  const [pendingConvCounts, setPendingConvCounts] = useState<Record<string, number>>({});
   const [chatError, setChatError] = useState<string | null>(null);
   const [lastFailedMessage, setLastFailedMessage] = useState<string | null>(null);
+  const [lastFailedMessageId, setLastFailedMessageId] = useState<string | null>(null);
   const [activeBrickCelebration, setActiveBrickCelebration] = useState<{ reason: string } | null>(null);
+
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  messagesRef.current = messages;
+  const activeConversationIdRef = useRef<Record<CompanionMode, string | null>>(activeConversationId);
+  activeConversationIdRef.current = activeConversationId;
+  const conversationsRef = useRef<Record<CompanionMode, ConversationMeta[]>>(conversations);
+  conversationsRef.current = conversations;
+  const conversationCacheRef = useRef<Record<string, ChatMessage[]>>({});
+  const sendQueueRef = useRef<ChatQueueJob[]>([]);
+  const activeJobMsgIdsRef = useRef<Set<string>>(new Set());
+  const isProcessingQueueRef = useRef<boolean>(false);
+
+  const activeViewConvId = activeConversationId[companionMode];
+  const isAiTyping = activeViewConvId
+    ? (pendingConvCounts[activeViewConvId] || 0) > 0
+    : Object.values(pendingConvCounts).some((count) => count > 0);
 
   const [totalBricksEarned, setTotalBricksEarned] = useState<number>(() => {
     const saved = localStorage.getItem(STORAGE_KEY + '_bricks');
@@ -371,6 +413,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ambientVolume: Number(data.preferences?.ambientVolume ?? 0.4),
         reducedMotion: Boolean(data.preferences?.reducedMotion),
         guardianWellbeingCheckin: Boolean(data.preferences?.guardianWellbeingCheckin),
+        autoMoodTrackingEnabled: data.preferences?.autoMoodTrackingEnabled ?? true,
+        rememberedContext: Array.isArray(data.preferences?.rememberedContext)
+          ? data.preferences.rememberedContext
+          : [],
+        preferredLanguage:
+          typeof data.preferences?.preferredLanguage === 'string'
+            ? data.preferences.preferredLanguage
+            : 'auto',
       },
     };
     setUser(loadedProfile);
@@ -517,10 +567,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const msgs: ChatMessage[] = [];
       msgsSnap.forEach((d) => msgs.push(d.data() as ChatMessage));
       msgs.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-      if (msgs.length > 0) {
-        setMessages(msgs);
-      } else {
-        setMessages([createWelcomeMessage(companionMode, user?.fullName)]);
+
+      const localPool = [
+        ...(conversationCacheRef.current[convId] || []),
+        ...messagesRef.current.filter((m) => !m.conversationId || m.conversationId === convId),
+      ];
+      const merged = mergePersistedAndFailedLocalMessages(
+        msgs,
+        localPool,
+        convId,
+        createWelcomeMessage(companionModeRef.current, user?.fullName)
+      );
+
+      // Preserve any actively queued or in-flight user messages for this conversation
+      const mergedIds = new Set(merged.map((m) => m.id));
+      for (const local of localPool) {
+        if (
+          activeJobMsgIdsRef.current.has(local.id) &&
+          !mergedIds.has(local.id)
+        ) {
+          merged.push(local);
+          mergedIds.add(local.id);
+        }
+      }
+      merged.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+
+      conversationCacheRef.current[convId] = merged;
+      const currentlyViewedId = activeConversationIdRef.current[companionModeRef.current];
+      if (!currentlyViewedId || currentlyViewedId === convId) {
+        messagesRef.current = merged;
+        setMessages(merged);
       }
     } catch (err) {
       console.warn('Could not load conversation messages:', err);
@@ -980,6 +1056,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const logout = async () => {
     authFlowLockRef.current = false;
+    sendQueueRef.current = [];
+    activeJobMsgIdsRef.current.clear();
+    conversationCacheRef.current = {};
+    isProcessingQueueRef.current = false;
+    setPendingConvCounts({});
     try {
       await signOut(auth);
     } catch {
@@ -988,9 +1069,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     firestoreUserReadyRef.current = null;
     setUser(null);
     setFirebaseUser(null);
-    setMessages([createWelcomeMessage('friend')]);
+    const freshWelcome = [createWelcomeMessage('friend')];
+    messagesRef.current = freshWelcome;
+    setMessages(freshWelcome);
     setConversations({ friend: [], soulmate: [], tutor: [], guide: [] });
-    setActiveConversationId({ friend: null, soulmate: null, tutor: null, guide: null });
+    const emptyActive = { friend: null, soulmate: null, tutor: null, guide: null };
+    activeConversationIdRef.current = emptyActive;
+    setActiveConversationId(emptyActive);
     setTotalBricksEarned(0);
     setCurrentHouse(null);
     setCompletedHouses([]);
@@ -999,6 +1084,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setWellbeingPrompt(null);
     setChatError(null);
     setLastFailedMessage(null);
+    setLastFailedMessageId(null);
 
     // Completely clear all user-specific storage keys
     localStorage.removeItem(STORAGE_KEY + '_user');
@@ -1039,15 +1125,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    const previousMode = companionModeRef.current;
+    companionModeRef.current = mode;
     setCompanionModeState(mode);
 
     // TOPIC PRESERVATION:
     // If the active chat already contains user messages (ongoing conversation),
-    // PRESERVE the context across mode switches so switching from Friend to Guide doesn't reset!
-    const hasUserMessage = messages.some((m) => m.sender === 'user');
+    // PRESERVE the context across mode switches so switching modes mid-chat doesn't reset!
+    const hasUserMessage = messagesRef.current.some((m) => m.sender === 'user');
     if (hasUserMessage) {
-      const currentActiveId = activeConversationId[companionMode] || activeConversationId[mode];
+      const currentActiveId =
+        activeConversationIdRef.current[previousMode] || activeConversationIdRef.current[mode];
       if (currentActiveId) {
+        activeConversationIdRef.current = {
+          ...activeConversationIdRef.current,
+          [mode]: currentActiveId,
+        };
         setActiveConversationId((prev) => ({ ...prev, [mode]: currentActiveId }));
         const uid = auth.currentUser?.uid || user?.id;
         if (uid && auth.currentUser) {
@@ -1061,20 +1154,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     // Check if we have an active conversation for this mode
-    const currentActiveId = activeConversationId[mode];
+    const currentActiveId = activeConversationIdRef.current[mode];
     const uid = auth.currentUser?.uid || user?.id;
 
     if (currentActiveId && uid) {
       await loadConversationMessages(uid, currentActiveId);
+    } else if (currentActiveId && conversationCacheRef.current[currentActiveId]) {
+      const cached = conversationCacheRef.current[currentActiveId];
+      messagesRef.current = cached;
+      setMessages(cached);
     } else {
-      const modeConvs = conversations[mode] || [];
+      const modeConvs = conversationsRef.current[mode] || [];
       if (modeConvs.length > 0 && uid) {
         const topConv = modeConvs[0];
+        activeConversationIdRef.current = { ...activeConversationIdRef.current, [mode]: topConv.id };
         setActiveConversationId((prev) => ({ ...prev, [mode]: topConv.id }));
         await loadConversationMessages(uid, topConv.id);
       } else {
         // Start fresh initial conversation for this mode
         const welcome = createWelcomeMessage(mode, user?.fullName);
+        messagesRef.current = [welcome];
         setMessages([welcome]);
       }
     }
@@ -1082,14 +1181,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const createConversation = async (mode: CompanionMode, customTitle?: string): Promise<string> => {
     const uid = auth.currentUser?.uid || user?.id || 'traveler';
-    const convId = 'conv_' + Date.now();
+    const convId = createUniqueId('conv');
     const modeNames = {
       friend: 'Café Banter',
       soulmate: 'Heartfelt Sanctuary',
       tutor: 'Study Mentorship',
       guide: 'Mentorship & Guidance',
     };
-    const title = customTitle || `${modeNames[mode]} #${(conversations[mode]?.length || 0) + 1}`;
+    const title = customTitle || `${modeNames[mode]} #${(conversationsRef.current[mode]?.length || 0) + 1}`;
 
     const newConv: ConversationMeta = {
       id: convId,
@@ -1101,13 +1200,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       messageCount: 1,
     };
 
-    setConversations((prev) => ({
-      ...prev,
-      [mode]: [newConv, ...(prev[mode] || [])],
-    }));
+    const nextConvs = {
+      ...conversationsRef.current,
+      [mode]: [newConv, ...(conversationsRef.current[mode] || [])],
+    };
+    conversationsRef.current = nextConvs;
+    setConversations(nextConvs);
+
+    activeConversationIdRef.current = { ...activeConversationIdRef.current, [mode]: convId };
     setActiveConversationId((prev) => ({ ...prev, [mode]: convId }));
 
     const welcomeMsg = createWelcomeMessage(mode, user?.fullName);
+    welcomeMsg.conversationId = convId;
+    conversationCacheRef.current[convId] = [welcomeMsg];
+    messagesRef.current = [welcomeMsg];
     setMessages([welcomeMsg]);
 
     await persistConversationDoc(newConv);
@@ -1118,7 +1224,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const switchConversation = async (convId: string) => {
     const uid = auth.currentUser?.uid || user?.id;
-    setActiveConversationId((prev) => ({ ...prev, [companionMode]: convId }));
+    const prevActiveId = activeConversationIdRef.current[companionModeRef.current];
+    if (prevActiveId) {
+      conversationCacheRef.current[prevActiveId] = messagesRef.current;
+    }
+
+    activeConversationIdRef.current = {
+      ...activeConversationIdRef.current,
+      [companionModeRef.current]: convId,
+    };
+    setActiveConversationId((prev) => ({ ...prev, [companionModeRef.current]: convId }));
+
+    if (conversationCacheRef.current[convId]) {
+      const cached = conversationCacheRef.current[convId];
+      messagesRef.current = cached;
+      setMessages(cached);
+    }
     if (uid) {
       await loadConversationMessages(uid, convId);
     }
@@ -1253,7 +1374,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     updateUserPreferences({ autoMoodTrackingEnabled: enabled });
   };
 
-  const setPreferredLanguage = async (lang: 'en' | 'ta' | 'tanglish' | 'auto') => {
+  const setPreferredLanguage = async (lang: string) => {
     if (!user) return;
     updateUserPreferences({ preferredLanguage: lang });
   };
@@ -1266,149 +1387,375 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Chat message sending
-  const sendMessage = async (text: string) => {
-    if (!text.trim()) return;
+  // Helpers for isolated, sequential chat queue & persistence
+  const updateConversationMessages = (
+    convId: string,
+    updater: (prev: ChatMessage[]) => ChatMessage[]
+  ) => {
+    const currentViewConvId = activeConversationIdRef.current[companionModeRef.current];
+    const baseList =
+      currentViewConvId === convId || !currentViewConvId
+        ? messagesRef.current
+        : conversationCacheRef.current[convId] || [];
+    const nextList = updater(baseList);
+    conversationCacheRef.current[convId] = nextList;
 
-    setChatError(null);
-    setLastFailedMessage(null);
-
-    const now = new Date();
-    const userMsg: ChatMessage = {
-      id: 'usr_' + Date.now(),
-      sender: 'user',
-      text: text.trim(),
-      timestamp: now.toISOString(),
-      formattedTime: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      mode: companionMode,
-    };
-
-    setMessages((prev) => [...prev, userMsg]);
-    setIsAiTyping(true);
-
-    const activeConvId = activeConversationId[companionMode] || undefined;
-    persistMessageDoc(userMsg, activeConvId).catch(() => {});
-
-    try {
-      // Send up to 24 previous message parts (12 turns) to prevent amnesia
-      const historyPayload = messages.slice(-24).map((m) => ({
-        role: m.sender === 'user' ? ('user' as const) : ('model' as const),
-        parts: m.text,
-      }));
-
-      // Get Firebase ID token if available for authentication header
-      let authHeader: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (auth.currentUser) {
-        try {
-          const idToken = await auth.currentUser.getIdToken();
-          authHeader['Authorization'] = `Bearer ${idToken}`;
-        } catch {
-          // ignore
-        }
-      }
-
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: authHeader,
-        body: JSON.stringify({
-          message: text.trim(),
-          history: historyPayload,
-          mode: companionMode,
-          userName: user?.fullName || 'friend',
-          isMinor: !!user?.isMinor,
-          rememberedContext: user?.preferences?.rememberedContext || [],
-          preferredLanguage: user?.preferences?.preferredLanguage || 'auto',
-          houseName: currentHouse?.name || 'Dream Sanctuary',
-          houseStage: currentHouse?.stage || 'foundation',
-          totalBricksEarned,
-        }),
-      });
-
-      const data = await res.json();
-      setIsAiTyping(false);
-
-      if (!res.ok) {
-        const errorText = data.error || `Server responded with status ${res.status}.`;
-        setChatError(errorText);
-        setLastFailedMessage(text.trim());
-        const errMsg: ChatMessage = {
-          id: 'bot_err_' + Date.now(),
-          sender: 'spashta',
-          text: `⚠️ ${errorText}`,
-          timestamp: new Date().toISOString(),
-          formattedTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          mode: companionMode,
-          error: true,
-        };
-        setMessages((prev) => [...prev, errMsg]);
-        return;
-      }
-
-      const replyTime = new Date();
-      const botMsg: ChatMessage = {
-        id: 'bot_' + Date.now(),
-        sender: 'spashta',
-        text: data.reply || "I'm right here with you.",
-        timestamp: replyTime.toISOString(),
-        formattedTime: replyTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        mode: companionMode,
-        brickAwarded: data.earnedBrick
-          ? { reason: data.brickReason || 'You found a moment of genuine clarity!' }
-          : undefined,
-      };
-
-      setMessages((prev) => [...prev, botMsg]);
-      persistMessageDoc(botMsg, activeConvId).catch(() => {});
-
-      if (data.earnedBrick) {
-        awardClarityBrick(data.brickReason || 'Earned through thoughtful reflection.');
-      }
-
-      // Contextual auto-mood tracking with user consent
-      if (data.detectedMood && user?.preferences?.autoMoodTrackingEnabled !== false) {
-        addMoodRecord(
-          data.detectedMood as MoodType,
-          3,
-          data.moodContext || `Reflected in ${companionMode} mode`,
-          ['chat_reflection'],
-          'ai_inferred',
-          typeof data.moodConfidence === 'number' ? data.moodConfidence : 0.8,
-          data.moodContext || undefined,
-          companionMode
-        );
-      }
-
-      if (data.wellbeingConcern) {
-        setWellbeingPrompt({
-          id: 'wellbeing_' + Date.now(),
-          triggeredAt: new Date().toISOString(),
-          reason: 'I noticed things felt a little heavy just now. Just checking in on you gently.',
-          status: 'pending',
-        });
-      }
-    } catch (err: unknown) {
-      setIsAiTyping(false);
-      const msg = err instanceof Error ? err.message : 'Network error';
-      setChatError(`Could not reach the server: ${msg}`);
-      setLastFailedMessage(text.trim());
-      const errMsg: ChatMessage = {
-        id: 'bot_net_err_' + Date.now(),
-        sender: 'spashta',
-        text: `⚠️ Network error: Could not reach the companion server. Please check your connection and try again.`,
-        timestamp: new Date().toISOString(),
-        formattedTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        mode: companionMode,
-        error: true,
-      };
-      setMessages((prev) => [...prev, errMsg]);
+    if (activeConversationIdRef.current[companionModeRef.current] === convId || !currentViewConvId) {
+      messagesRef.current = nextList;
+      setMessages(nextList);
     }
   };
 
+  const adjustPendingConvCount = (convId: string, delta: number) => {
+    setPendingConvCounts((prev) => {
+      const nextCount = Math.max(0, (prev[convId] || 0) + delta);
+      if (nextCount === 0) {
+        const { [convId]: _removed, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [convId]: nextCount };
+    });
+  };
+
+  const ensureActiveConversationForMode = (mode: CompanionMode): string => {
+    const existingId = activeConversationIdRef.current[mode];
+    if (existingId) {
+      if (!conversationCacheRef.current[existingId]) {
+        conversationCacheRef.current[existingId] = messagesRef.current;
+      }
+      return existingId;
+    }
+
+    const uid = auth.currentUser?.uid || user?.id || 'traveler';
+    const convId = createUniqueId('conv');
+    const modeNames = {
+      friend: 'Café Banter',
+      soulmate: 'Heartfelt Sanctuary',
+      tutor: 'Study Mentorship',
+      guide: 'Mentorship & Guidance',
+    };
+    const title = `${modeNames[mode]} #${(conversationsRef.current[mode]?.length || 0) + 1}`;
+    const newConv: ConversationMeta = {
+      id: convId,
+      userId: uid,
+      mode,
+      title,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      messageCount: messagesRef.current.length || 1,
+    };
+
+    const nextConvs = {
+      ...conversationsRef.current,
+      [mode]: [newConv, ...(conversationsRef.current[mode] || [])],
+    };
+    conversationsRef.current = nextConvs;
+    setConversations(nextConvs);
+
+    activeConversationIdRef.current = {
+      ...activeConversationIdRef.current,
+      [mode]: convId,
+    };
+    setActiveConversationId((prev) => ({ ...prev, [mode]: convId }));
+
+    const taggedInitial = messagesRef.current.map((m) =>
+      m.conversationId ? m : { ...m, conversationId: convId }
+    );
+    conversationCacheRef.current[convId] = taggedInitial;
+    messagesRef.current = taggedInitial;
+    setMessages(taggedInitial);
+
+    persistConversationDoc(newConv).catch(() => {});
+    return convId;
+  };
+
+  const processSendQueue = async () => {
+    if (isProcessingQueueRef.current) return;
+    isProcessingQueueRef.current = true;
+
+    try {
+      while (sendQueueRef.current.length > 0) {
+        const job = sendQueueRef.current.shift()!;
+        const targetConvId = job.convId;
+
+        updateConversationMessages(targetConvId, (prev) =>
+          updateMessageStatus(prev, job.userMsgId, {
+            status: 'generating',
+            error: false,
+            errorMessage: undefined,
+          })
+        );
+
+        try {
+          const convMessages =
+            conversationCacheRef.current[targetConvId] || messagesRef.current;
+          const historyPayload = buildApiHistoryForTurn(convMessages, job.userMsgId, 24);
+
+          const requestBody = JSON.stringify({
+            message: job.text,
+            history: historyPayload,
+            mode: job.mode,
+            userName: job.userName,
+            isMinor: job.isMinor,
+            rememberedContext: job.rememberedContext,
+            preferredLanguage: job.preferredLanguage,
+            houseName: job.houseName,
+            houseStage: job.houseStage,
+            totalBricksEarned: job.totalBricksEarnedSnapshot,
+          });
+
+          const postChatOnce = async (forceRefreshToken = false) => {
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (auth.currentUser) {
+              try {
+                const idToken = await auth.currentUser.getIdToken(forceRefreshToken);
+                headers['Authorization'] = `Bearer ${idToken}`;
+              } catch {
+                // ignore token read failure; backend validates when present
+              }
+            }
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 65_000);
+            try {
+              const response = await fetch('/api/chat', {
+                method: 'POST',
+                headers,
+                body: requestBody,
+                signal: controller.signal,
+              });
+              const rawBody = await response.text();
+              let parsed: any = {};
+              try {
+                parsed = rawBody ? JSON.parse(rawBody) : {};
+              } catch {
+                parsed = {};
+              }
+              return { res: response, data: parsed };
+            } finally {
+              clearTimeout(timeoutId);
+            }
+          };
+
+          let { res, data } = await postChatOnce(false);
+          if (res.status === 401 && auth.currentUser) {
+            ({ res, data } = await postChatOnce(true));
+          }
+
+          if (!res.ok || !data || typeof data.reply !== 'string' || !data.reply.trim()) {
+            const friendlyError =
+              res.status === 401
+                ? 'Your session expired. Please sign in again.'
+                : res.status === 403 && data?.isMinorRestricted
+                ? data.error || 'Soulmate Mode is strictly reserved for users 18+.'
+                : res.status === 429 && typeof data?.error === 'string'
+                ? data.error
+                : "Spashy couldn't connect right now. Please try again.";
+
+            updateConversationMessages(targetConvId, (prev) =>
+              updateMessageStatus(prev, job.userMsgId, {
+                status: 'failed',
+                error: true,
+                errorMessage: friendlyError,
+              })
+            );
+            setChatError(friendlyError);
+            setLastFailedMessage(job.text);
+            setLastFailedMessageId(job.userMsgId);
+            continue;
+          }
+
+          const replyTime = new Date();
+          const botMsg: ChatMessage = {
+            id: createUniqueId('bot'),
+            requestId: job.requestId,
+            conversationId: targetConvId,
+            sender: 'spashta',
+            text: data.reply.trim(),
+            timestamp: replyTime.toISOString(),
+            formattedTime: replyTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            mode: job.mode,
+            status: 'completed',
+            brickAwarded: data.earnedBrick
+              ? { reason: data.brickReason || 'You found a moment of genuine clarity!' }
+              : undefined,
+          };
+
+          let completedUserMsg: ChatMessage | undefined;
+          updateConversationMessages(targetConvId, (prev) => {
+            const updated = applyCompletedTurn(prev, job.userMsgId, botMsg);
+            completedUserMsg = updated.find((m) => m.id === job.userMsgId);
+            return updated;
+          });
+
+          if (completedUserMsg) {
+            persistMessageDoc(completedUserMsg, targetConvId).catch(() => {});
+          }
+          persistMessageDoc(botMsg, targetConvId).catch(() => {});
+
+          if (data.earnedBrick) {
+            awardClarityBrick(data.brickReason || 'Earned through thoughtful reflection.');
+          }
+
+          if (data.detectedMood && user?.preferences?.autoMoodTrackingEnabled !== false) {
+            addMoodRecord(
+              data.detectedMood as MoodType,
+              3,
+              data.moodContext || `Reflected in ${job.mode} mode`,
+              ['chat_reflection'],
+              'ai_inferred',
+              typeof data.moodConfidence === 'number' ? data.moodConfidence : 0.8,
+              data.moodContext || undefined,
+              job.mode
+            );
+          }
+
+          if (data.wellbeingConcern) {
+            setWellbeingPrompt({
+              id: createUniqueId('wellbeing'),
+              triggeredAt: new Date().toISOString(),
+              reason: 'I noticed things felt a little heavy just now. Just checking in on you gently.',
+              status: 'pending',
+            });
+          }
+        } catch {
+          const friendlyError = "Spashy couldn't connect right now. Please try again.";
+          updateConversationMessages(targetConvId, (prev) =>
+            updateMessageStatus(prev, job.userMsgId, {
+              status: 'failed',
+              error: true,
+              errorMessage: friendlyError,
+            })
+          );
+          setChatError(friendlyError);
+          setLastFailedMessage(job.text);
+          setLastFailedMessageId(job.userMsgId);
+        } finally {
+          activeJobMsgIdsRef.current.delete(job.userMsgId);
+          adjustPendingConvCount(targetConvId, -1);
+        }
+      }
+    } finally {
+      isProcessingQueueRef.current = false;
+      if (sendQueueRef.current.length > 0) {
+        void processSendQueue();
+      }
+    }
+  };
+
+  // Chat message sending (queued sequentially so rapid & repeated sends never collide)
+  const sendMessage = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    setChatError(null);
+    setLastFailedMessage(null);
+    setLastFailedMessageId(null);
+
+    const activeMode = companionModeRef.current;
+    const targetConvId = ensureActiveConversationForMode(activeMode);
+    const requestId = createUniqueId('req');
+    const userMsgId = createUniqueId('usr');
+    const now = new Date();
+
+    const userMsg: ChatMessage = {
+      id: userMsgId,
+      requestId,
+      conversationId: targetConvId,
+      sender: 'user',
+      text: trimmed,
+      timestamp: now.toISOString(),
+      formattedTime: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      mode: activeMode,
+      status: 'sending',
+    };
+
+    activeJobMsgIdsRef.current.add(userMsgId);
+    adjustPendingConvCount(targetConvId, 1);
+    updateConversationMessages(targetConvId, (prev) => [...prev, userMsg]);
+
+    sendQueueRef.current.push({
+      requestId,
+      userMsgId,
+      convId: targetConvId,
+      mode: activeMode,
+      text: trimmed,
+      userName: user?.fullName || 'friend',
+      isMinor: !!user?.isMinor,
+      rememberedContext: user?.preferences?.rememberedContext || [],
+      preferredLanguage: user?.preferences?.preferredLanguage || 'auto',
+      houseName: currentHouse?.name || 'Dream Sanctuary',
+      houseStage: currentHouse?.stage || 'foundation',
+      totalBricksEarnedSnapshot: totalBricksEarned,
+    });
+
+    await processSendQueue();
+  };
+
+  const retryMessage = async (messageId: string) => {
+    if (activeJobMsgIdsRef.current.has(messageId)) return;
+
+    const currentViewConvId = activeConversationIdRef.current[companionModeRef.current];
+    const targetMsg =
+      messagesRef.current.find((m) => m.id === messageId && m.sender === 'user') ||
+      (currentViewConvId
+        ? conversationCacheRef.current[currentViewConvId]?.find(
+            (m) => m.id === messageId && m.sender === 'user'
+          )
+        : undefined);
+
+    if (!targetMsg || targetMsg.status !== 'failed') return;
+
+    const retryMode = targetMsg.mode || companionModeRef.current;
+    const targetConvId = targetMsg.conversationId || ensureActiveConversationForMode(retryMode);
+    const requestId = createUniqueId('req');
+
+    setChatError(null);
+    setLastFailedMessage(null);
+    setLastFailedMessageId(null);
+
+    activeJobMsgIdsRef.current.add(targetMsg.id);
+    adjustPendingConvCount(targetConvId, 1);
+    updateConversationMessages(targetConvId, (prev) =>
+      updateMessageStatus(prev, targetMsg.id, {
+        requestId,
+        status: 'sending',
+        error: false,
+        errorMessage: undefined,
+      })
+    );
+
+    sendQueueRef.current.push({
+      requestId,
+      userMsgId: targetMsg.id,
+      convId: targetConvId,
+      mode: retryMode,
+      text: targetMsg.text.trim(),
+      userName: user?.fullName || 'friend',
+      isMinor: !!user?.isMinor,
+      rememberedContext: user?.preferences?.rememberedContext || [],
+      preferredLanguage: user?.preferences?.preferredLanguage || 'auto',
+      houseName: currentHouse?.name || 'Dream Sanctuary',
+      houseStage: currentHouse?.stage || 'foundation',
+      totalBricksEarnedSnapshot: totalBricksEarned,
+    });
+
+    await processSendQueue();
+  };
+
   const retryLastMessage = async () => {
+    const failedCandidate =
+      (lastFailedMessageId &&
+        messagesRef.current.find((m) => m.id === lastFailedMessageId && m.status === 'failed')) ||
+      [...messagesRef.current].reverse().find((m) => m.sender === 'user' && m.status === 'failed');
+
+    if (failedCandidate) {
+      await retryMessage(failedCandidate.id);
+      return;
+    }
+
     if (lastFailedMessage) {
-      // Remove last error message from feed
-      setMessages((prev) => prev.filter((m) => !m.error));
       const retryText = lastFailedMessage;
+      setMessages((prev) => prev.filter((m) => !m.error));
       setLastFailedMessage(null);
       setChatError(null);
       await sendMessage(retryText);
@@ -1418,13 +1765,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const clearChatError = () => {
     setChatError(null);
     setLastFailedMessage(null);
+    setLastFailedMessageId(null);
   };
 
   const clearChat = () => {
-    setMessages([createWelcomeMessage(companionMode, user?.fullName)]);
-    const fbUser = auth.currentUser;
-    const activeConvId = activeConversationId[companionMode];
+    const activeConvId = activeConversationIdRef.current[companionModeRef.current];
+    if (activeConvId) {
+      sendQueueRef.current = sendQueueRef.current.filter((job) => {
+        const drop = job.convId === activeConvId;
+        if (drop) activeJobMsgIdsRef.current.delete(job.userMsgId);
+        return !drop;
+      });
+      setPendingConvCounts((prev) => {
+        const { [activeConvId]: _removed, ...rest } = prev;
+        return rest;
+      });
+    }
 
+    const freshWelcome = [createWelcomeMessage(companionModeRef.current, user?.fullName)];
+    if (activeConvId) {
+      conversationCacheRef.current[activeConvId] = freshWelcome;
+    }
+    messagesRef.current = freshWelcome;
+    setMessages(freshWelcome);
+    setChatError(null);
+    setLastFailedMessage(null);
+    setLastFailedMessageId(null);
+
+    const fbUser = auth.currentUser;
     if (fbUser && firestoreUserReadyRef.current === fbUser.uid && activeConvId) {
       getDocs(
         query(
@@ -1454,7 +1822,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     mode: CompanionMode = companionMode
   ) => {
     const newRecord: MoodRecord = {
-      id: 'mood_' + Date.now(),
+      id: createUniqueId('mood'),
       timestamp: new Date().toISOString(),
       dateStr: new Date().toISOString().slice(0, 10),
       mood,
@@ -1552,6 +1920,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteConversation,
         messages,
         sendMessage,
+        retryMessage,
         retryLastMessage,
         clearChat,
         isAiTyping,

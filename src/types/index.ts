@@ -38,7 +38,7 @@ export interface UserProfile {
     guardianWellbeingCheckin: boolean;
     autoMoodTrackingEnabled?: boolean;
     rememberedContext?: string[];
-    preferredLanguage?: 'en' | 'ta' | 'tanglish' | 'auto';
+    preferredLanguage?: string;
   };
 }
 
@@ -82,8 +82,16 @@ export interface HouseProject {
   reflectionLog: string[];
 }
 
+export type MessageDeliveryStatus =
+  | 'sending'
+  | 'sent'
+  | 'generating'
+  | 'completed'
+  | 'failed';
+
 export interface ChatMessage {
   id: string;
+  requestId?: string;
   conversationId?: string;
   userId?: string;
   sender: 'user' | 'spashta';
@@ -97,6 +105,8 @@ export interface ChatMessage {
     stageMilestone?: string;
   };
   error?: boolean;
+  status?: MessageDeliveryStatus;
+  errorMessage?: string;
 }
 
 export type MoodType = 

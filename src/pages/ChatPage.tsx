@@ -19,10 +19,13 @@ import {
   X,
   AlertCircle,
   Brain,
+  Clock,
+  Loader2,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { CompanionMode } from '../types';
 import { SpashtaMascot } from '../components/mascot/SpashtaMascot';
+import { isAccidentalBurstSubmit } from '../utils/chatHelpers';
 
 // Custom Markdown Formatter with Code Copy
 const FormattedMessage: React.FC<{ text: string }> = ({ text }) => {
@@ -200,6 +203,7 @@ export const ChatPage: React.FC = () => {
     setCompanionMode,
     messages,
     sendMessage,
+    retryMessage,
     retryLastMessage,
     clearChat,
     isAiTyping,
@@ -226,6 +230,8 @@ export const ChatPage: React.FC = () => {
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const lastUiSubmitRef = useRef<{ text: string; at: number } | null>(null);
+  const uiSubmitLockRef = useRef<boolean>(false);
 
   const isMinor = !!user?.isMinor;
 
@@ -235,13 +241,25 @@ export const ChatPage: React.FC = () => {
 
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!input.trim() || isAiTyping) return;
-    const textToSend = input;
+    const trimmed = input.trim();
+    if (!trimmed || uiSubmitLockRef.current) return;
+
+    const nowMs = Date.now();
+    if (isAccidentalBurstSubmit(lastUiSubmitRef.current, trimmed, nowMs)) {
+      return;
+    }
+
+    uiSubmitLockRef.current = true;
+    lastUiSubmitRef.current = { text: trimmed, at: nowMs };
     setInput('');
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
-    await sendMessage(textToSend);
+    try {
+      await sendMessage(trimmed);
+    } finally {
+      uiSubmitLockRef.current = false;
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -283,7 +301,7 @@ export const ChatPage: React.FC = () => {
       bgGradient: 'from-[#FFFDF9] via-[#FFF8EB] to-[#FFF0D9]',
       accentColor: '#F5C754',
       title: 'Friend Mode',
-      vibe: 'Warm Café • Banter, Humor & Tamil/English/Tanglish Talk',
+      vibe: 'Warm Café • Banter, Humor & Friendly Talk',
       icon: <Coffee className="w-4 h-4 text-[#7A5B0B]" />,
       ambientDoodles: ['☕', '🥐', '✨', '🏰', '🍪'],
       cardBorder: 'border-[#FFE39A]',
@@ -375,7 +393,7 @@ export const ChatPage: React.FC = () => {
                   ? 'bg-white text-[#292B42] shadow-sm border border-[#FFE39A]'
                   : 'text-[#525672] hover:text-[#292B42]'
               }`}
-              title="Friend Mode: Casual café banter, humor, English/Tamil/Tanglish"
+              title="Friend Mode: Casual café banter and authentic humor"
             >
               <span>☕</span>
               <span className="hidden sm:inline">Friend</span>
@@ -679,8 +697,10 @@ export const ChatPage: React.FC = () => {
 
                 <div
                   className={`rounded-3xl p-4 sm:p-5 relative transition-all duration-200 ${
-                    msg.error
-                      ? 'bg-rose-50 text-rose-950 border-2 border-rose-300 rounded-bl-xs shadow-sm'
+                    msg.status === 'failed' || msg.error
+                      ? `bg-rose-50 text-rose-950 border-2 border-rose-300 shadow-sm ${
+                          isUser ? 'rounded-br-xs' : 'rounded-bl-xs'
+                        }`
                       : isUser
                       ? 'bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] rounded-br-xs shadow-md border-2 border-[#F5C754]'
                       : 'bg-white text-[#292B42] rounded-bl-xs border-2 border-[#FFE39A] shadow-sm'
@@ -727,24 +747,58 @@ export const ChatPage: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Retry button for error message */}
-                  {msg.error && (
-                    <button
-                      onClick={retryLastMessage}
-                      className="mt-3 px-3 py-1 bg-rose-600 text-white rounded-xl text-xs font-bold hover:bg-rose-700 flex items-center gap-1.5 cursor-pointer shadow-sm"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Retry sending</span>
-                    </button>
+                  {/* Retry button for legacy error bubble OR failed user message */}
+                  {(msg.status === 'failed' || msg.error) && (
+                    <div className="mt-3 pt-2 border-t border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800">
+                      {isUser && msg.errorMessage && (
+                        <span className="font-medium">{msg.errorMessage}</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => (isUser ? retryMessage(msg.id) : retryLastMessage())}
+                        className="px-3 py-1 bg-rose-600 text-white rounded-xl text-xs font-bold hover:bg-rose-700 flex items-center gap-1.5 cursor-pointer shadow-sm"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Retry</span>
+                      </button>
+                    </div>
                   )}
                 </div>
               </div>
 
-              {/* Delivery Receipt */}
+              {/* Delivery Receipt aligned with true request lifecycle */}
               {isUser && (
-                <div className="flex items-center gap-1 mt-1 px-2 text-[10px] text-emerald-700 font-bold">
-                  <CheckCheck className="w-3 h-3" />
-                  <span>Sent</span>
+                <div className="flex items-center gap-1 mt-1 px-2 text-[10px] font-bold">
+                  {msg.status === 'sending' && (
+                    <span className="flex items-center gap-1 text-[#7A5B0B]">
+                      <Clock className="w-3 h-3" />
+                      <span>Sending...</span>
+                    </span>
+                  )}
+                  {msg.status === 'sent' && (
+                    <span className="flex items-center gap-1 text-[#7A5B0B]">
+                      <Check className="w-3 h-3" />
+                      <span>Sent</span>
+                    </span>
+                  )}
+                  {msg.status === 'generating' && (
+                    <span className="flex items-center gap-1 text-amber-700">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>Generating reply...</span>
+                    </span>
+                  )}
+                  {(msg.status === 'failed' || msg.error) && (
+                    <span className="flex items-center gap-1 text-rose-700">
+                      <AlertCircle className="w-3 h-3" />
+                      <span>Failed</span>
+                    </span>
+                  )}
+                  {(!msg.status || msg.status === 'completed') && !msg.error && (
+                    <span className="flex items-center gap-1 text-emerald-700">
+                      <CheckCheck className="w-3 h-3" />
+                      <span>Completed</span>
+                    </span>
+                  )}
                 </div>
               )}
             </div>
@@ -794,7 +848,7 @@ export const ChatPage: React.FC = () => {
                   ? 'Ask any coding, math, science, academic, or decision question... (Enter to send)'
                   : activeModeKey === 'soulmate'
                   ? "Share whatever is weighing on your heart... (Enter to send)"
-                  : "Say anything on your mind! (Tamil / English / Tanglish welcome)..."
+                  : "Say anything on your mind... (Enter to send)"
               }
               className="w-full py-3 pl-4 pr-10 bg-transparent text-[#292B42] placeholder-[#8C90A8] text-sm font-medium focus:outline-none resize-none max-h-36 leading-relaxed"
             />
@@ -802,7 +856,7 @@ export const ChatPage: React.FC = () => {
 
           <button
             type="submit"
-            disabled={!input.trim() || isAiTyping}
+            disabled={!input.trim()}
             className="p-3.5 bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] rounded-2xl font-black shadow-md hover:scale-105 active:scale-95 disabled:opacity-40 transition flex items-center justify-center cursor-pointer border border-[#F5C754] shrink-0"
             title="Send Message"
           >
