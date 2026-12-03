@@ -3,7 +3,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import express from 'express';
 import { generate } from 'otplib';
-import type { DecodedIdToken } from 'firebase-admin/auth';
+import { initializeApp, cert, deleteApp } from 'firebase-admin/app';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import {
   createTotpAuthRouter,
   resolveTotpEncryptionKey,
@@ -11,6 +12,7 @@ import {
   decryptTotpSecret,
   type AuthBackendPort,
   type AuthUserSummary,
+  type AdminCapabilityStatus,
   type TotpCredentialRecord,
   type PendingEnrollmentRecord,
 } from '../server/authTotp.js';
@@ -26,6 +28,7 @@ class InMemoryFirebaseTestPort implements AuthBackendPort {
   public userWorkspaces = new Map<string, { fullName: string; bricks: number }>();
   public sentMigrationOtps = new Map<string, string>();
   public tokens = new Map<string, DecodedIdToken>();
+  public lastCustomTokenClaims: Array<Record<string, unknown> | undefined> = [];
 
   seedUser(user: AuthUserSummary, token: string, signInProvider = 'password') {
     this.users.set(user.uid, user);
@@ -46,13 +49,19 @@ class InMemoryFirebaseTestPort implements AuthBackendPort {
     } as unknown as DecodedIdToken);
   }
 
-  async getCapabilityStatus() {
+  async getCapabilityStatus(): Promise<AdminCapabilityStatus> {
     return {
       firebaseAdminInitialized: true,
       customTokenReady: true,
       totpEncryptionReady: true,
+      sessionSecretReady: true,
+      secretsDistinct: true,
       legacyMigrationEmailReady: true,
       credentialSource: 'service_account' as const,
+      runtimeEnvironment: 'local_node' as const,
+      projectId: 'spashta-d1f5a',
+      frontendProjectId: 'spashta-d1f5a',
+      projectMatch: true,
       blockerMessage: null,
     };
   }
@@ -76,6 +85,7 @@ class InMemoryFirebaseTestPort implements AuthBackendPort {
   }
 
   async createCustomToken(uid: string, claims?: Record<string, unknown>) {
+    this.lastCustomTokenClaims.push(claims);
     const payload = Buffer.from(JSON.stringify({ uid, claims })).toString('base64url');
     return `test-custom-token.${payload}.sig`;
   }
@@ -99,6 +109,8 @@ class InMemoryFirebaseTestPort implements AuthBackendPort {
       allow: boolean;
       nextRecord?: TotpCredentialRecord;
       errorStatus?: number;
+      errorCode?: string;
+      errorField?: 'email' | 'code' | 'form';
       errorMessage?: string;
     }>
   ) {
@@ -107,7 +119,13 @@ class InMemoryFirebaseTestPort implements AuthBackendPort {
     if (res.nextRecord) {
       this.credentials.set(uid, res.nextRecord);
     }
-    return { allow: res.allow, errorStatus: res.errorStatus, errorMessage: res.errorMessage };
+    return {
+      allow: res.allow,
+      errorStatus: res.errorStatus,
+      errorCode: res.errorCode,
+      errorField: res.errorField,
+      errorMessage: res.errorMessage,
+    };
   }
 
   async getPendingEnrollment(uid: string) {
@@ -189,10 +207,32 @@ async function runTotpSuite() {
     })
   );
 
-  // Default production router (with missing/placeholder Firebase Admin cert in .env)
+  // Unconfigured / IAM-blocked router simulation (deterministically tests fail-closed + zero IAM leakage even when local .env is configured)
+  const blockedPort = new InMemoryFirebaseTestPort();
+  blockedPort.getCapabilityStatus = async () => ({
+    firebaseAdminInitialized: true,
+    customTokenReady: false,
+    totpEncryptionReady: false,
+    sessionSecretReady: false,
+    secretsDistinct: false,
+    legacyMigrationEmailReady: false,
+    credentialSource: 'application_default' as const,
+    runtimeEnvironment: 'google_cloud' as const,
+    projectId: 'spashta-d1f5a',
+    frontendProjectId: 'spashta-d1f5a',
+    projectMatch: true,
+    blockerMessage:
+      "Permission 'iam.serviceAccounts.signBlob' denied on resource; https://console.cloud.google.com/iam-admin/troubleshooter/summary",
+  });
   const prodApp = express();
   prodApp.use(express.json());
-  prodApp.use('/api/auth', createTotpAuthRouter());
+  prodApp.use(
+    '/api/auth',
+    createTotpAuthRouter({
+      port: blockedPort,
+      getEncryptionKey: () => resolveTotpEncryptionKey('', ''),
+    })
+  );
 
   const seenSecrets: string[] = [];
   const seenCodes: string[] = [];
@@ -201,12 +241,38 @@ async function runTotpSuite() {
     // 1. Key separation & fail-closed production check
     const sameKeyCheck = resolveTotpEncryptionKey(testSessionSecret, testSessionSecret);
     assert.strictEqual(sameKeyCheck.ready, false, 'Encryption key equal to SESSION_SECRET must fail');
+    const prodStatusRes = await httpJson(prodApp, '/api/auth/status', 'GET');
+    const prodStatusStr = JSON.stringify(prodStatusRes.body || {});
+    assert.strictEqual(prodStatusRes.body.ready, false);
+    assert.strictEqual(
+      prodStatusRes.body.publicMessage,
+      'Sign-in is temporarily unavailable. Please try again later.'
+    );
+    assert.ok(
+      !prodStatusStr.includes('signBlob') &&
+        !prodStatusStr.includes('console.cloud.google.com') &&
+        !prodStatusStr.includes('troubleshooter') &&
+        !prodStatusStr.includes('PRIVATE KEY'),
+      'Public /api/auth/status must NEVER expose IAM permissions, troubleshooter URLs, or private key details'
+    );
     const prodLoginRes = await httpJson(prodApp, '/api/auth/totp/login', 'POST', {
       email: 'alice@example.com',
       code: '123456',
     });
     assert.strictEqual(prodLoginRes.status, 503, 'Production router without valid service account must fail closed with 503');
-    console.log('✅ PASS [1]: Key separation enforced & missing Firebase Admin credentials fail closed (503, zero bypass).');
+    assert.strictEqual(
+      prodLoginRes.body.error,
+      'Sign-in is temporarily unavailable. Please try again later.'
+    );
+
+    const welcomeUiSource = fs.readFileSync('src/pages/WelcomePage.tsx', 'utf8');
+    assert.ok(
+      !welcomeUiSource.includes('BACKEND FIREBASE ADMIN CONFIGURATION REQUIRED') &&
+        !welcomeUiSource.includes('TOTP_ENCRYPTION_KEY') &&
+        !welcomeUiSource.includes('Add valid FIREBASE_CLIENT_EMAIL'),
+      'WelcomePage UI must never render backend admin configuration banners or env var instructions'
+    );
+    console.log('✅ PASS [1]: Key separation enforced, missing credentials fail closed (503), and UI/API leak zero IAM/URL details.');
     passed++;
 
     // 2. Unverified account blocked from TOTP enrollment
@@ -277,7 +343,8 @@ async function runTotpSuite() {
       code: aliceEnrollCode,
     });
     assert.strictEqual(replaySameStep.status, 401);
-    console.log('✅ PASS [5]: Replaying previously accepted 6-digit code in same time step is rejected.');
+    assert.strictEqual(replaySameStep.body.errorCode, 'expired_code');
+    console.log('✅ PASS [5]: Replaying previously accepted 6-digit code in same time step is rejected as expired_code.');
     passed++;
 
     // 6. Advance time by 30 seconds -> fresh 6-digit code logs Alice in with customToken!
@@ -305,7 +372,16 @@ async function runTotpSuite() {
       code: oldExpiredCode,
     });
     assert.strictEqual(expiredRes.status, 401);
-    console.log('✅ PASS [7]: Expired TOTP code (2 minutes old) strictly rejected.');
+    assert.strictEqual(expiredRes.body.errorCode, 'expired_code');
+    assert.strictEqual(expiredRes.body.field, 'code');
+
+    const notEnrolledRes = await httpJson(app, '/api/auth/totp/login', 'POST', {
+      email: 'nobody@example.com',
+      code: '123456',
+    });
+    assert.strictEqual(notEnrolledRes.body.errorCode, 'not_enrolled');
+    assert.strictEqual(notEnrolledRes.body.field, 'email');
+    console.log('✅ PASS [7]: Expired TOTP code (expired_code) & un-enrolled email (not_enrolled) strictly classified.');
     passed++;
 
     // 8. Two separate accounts with independent TOTP secrets (Alice vs Bob)
@@ -336,6 +412,7 @@ async function runTotpSuite() {
       code: aliceCodeForBob,
     });
     assert.strictEqual(crossAccountAttempt.status, 401);
+    assert.strictEqual(crossAccountAttempt.body.errorCode, 'invalid_code');
     console.log('✅ PASS [8]: Independent secrets per user; Alice code rejected on Bob account.');
     passed++;
 
@@ -352,6 +429,7 @@ async function runTotpSuite() {
       code: '000000',
     });
     assert.strictEqual(fifthBad.status, 429, 'Account must lock temporarily after 5 consecutive failures');
+    assert.strictEqual(fifthBad.body.errorCode, 'too_many_attempts');
     console.log('✅ PASS [9]: Rate limit & temporary account lockout triggered after 5 failed attempts.');
     passed++;
 
@@ -466,7 +544,31 @@ async function runTotpSuite() {
     console.log('✅ PASS [13]: Firestore rules preserve strict cross-user isolation & deny client access to TOTP secrets.');
     passed++;
 
-    // 14. Verify ZERO TOTP secrets or accepted codes leaked to application logs
+    // 14. Verify ZERO TOTP secrets, accepted codes, or reserved claims leaked/emitted
+    const forbiddenCustomClaims = new Set([
+      'email_verified',
+      'sub',
+      'aud',
+      'iss',
+      'exp',
+      'iat',
+      'nbf',
+      'jti',
+      'auth_time',
+      'firebase',
+      'user_id',
+    ]);
+    assert.ok(testPort.lastCustomTokenClaims.length > 0, 'Expected custom tokens to be issued during tests');
+    for (const claimObj of testPort.lastCustomTokenClaims) {
+      if (!claimObj) continue;
+      for (const k of Object.keys(claimObj)) {
+        assert.ok(
+          !forbiddenCustomClaims.has(k),
+          `Reserved Firebase/OIDC claim '${k}' must never be passed into createCustomToken developer claims`
+        );
+      }
+    }
+
     const joinedLogs = capturedLogs.join('\n');
     for (const s of seenSecrets) {
       assert.ok(!joinedLogs.includes(s), 'TOTP secret leaked into application logs!');
@@ -475,7 +577,45 @@ async function runTotpSuite() {
       assert.ok(!joinedLogs.includes(c), 'TOTP 6-digit code leaked into application logs!');
     }
     assert.ok(!joinedLogs.includes(testEncKeyHex), 'Encryption key leaked into logs!');
-    console.log('✅ PASS [14]: Zero TOTP secrets, 6-digit codes, or encryption keys exposed in logs.');
+
+    // Verify firebase-admin local RSA custom token generation format using an isolated ephemeral test keypair
+    const { privateKey: testRsaPrivateKey, publicKey: testRsaPublicKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+    const ephemeralApp = initializeApp(
+      {
+        credential: cert({
+          projectId: 'spashta-d1f5a',
+          clientEmail: 'ephemeral-test@spashta-d1f5a.iam.gserviceaccount.com',
+          privateKey: testRsaPrivateKey,
+        }),
+        projectId: 'spashta-d1f5a',
+      },
+      'spashta-local-rsa-custom-token-test'
+    );
+    try {
+      const signedJwt = await getAuth(ephemeralApp).createCustomToken('uid_alice', {
+        auth_method: 'totp',
+      });
+      const jwtParts = signedJwt.split('.');
+      assert.strictEqual(jwtParts.length, 3, 'Firebase custom token must be a 3-part JWT');
+      const header = JSON.parse(Buffer.from(jwtParts[0], 'base64url').toString('utf8'));
+      const payload = JSON.parse(Buffer.from(jwtParts[1], 'base64url').toString('utf8'));
+      assert.strictEqual(header.alg, 'RS256');
+      assert.strictEqual(payload.uid, 'uid_alice');
+      assert.strictEqual(payload.claims?.auth_method, 'totp');
+      assert.strictEqual(payload.claims?.email_verified, undefined);
+      const verifier = crypto.createVerify('RSA-SHA256');
+      verifier.update(`${jwtParts[0]}.${jwtParts[1]}`);
+      assert.strictEqual(verifier.verify(testRsaPublicKey, Buffer.from(jwtParts[2], 'base64url')), true);
+      assert.ok(!joinedLogs.includes(signedJwt), 'Custom token must never appear in logs');
+    } finally {
+      await deleteApp(ephemeralApp).catch(() => {});
+    }
+
+    console.log('✅ PASS [14]: Zero TOTP secrets/codes in logs, zero reserved claims, and RS256 local custom-token signing verified.');
     passed++;
   } catch (err) {
     console.error('❌ FAIL:', err);

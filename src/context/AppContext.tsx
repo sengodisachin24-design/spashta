@@ -407,6 +407,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCurrentHouse(active);
       } else if (completed.length > 0) {
         setCurrentHouse(completed[completed.length - 1]);
+      } else {
+        setCurrentHouse(null);
       }
     } catch {
       // non-fatal
@@ -882,18 +884,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     fallbackProfile?: Partial<UserProfile>
   ) => {
     if (!customToken) {
-      throw new Error(
-        'Backend did not return a verified Firebase authentication token. Ensure Firebase Admin credentials are configured.'
-      );
+      throw new Error('Authentication service is temporarily unavailable. Please try again later.');
     }
-    authFlowLockRef.current = false;
-    const cred = await signInWithCustomToken(auth, customToken);
-    const fbUser = cred.user;
-    const exists = await loadUserWorkspaceFromFirestore(fbUser.uid);
-    if (!exists && fallbackProfile) {
-      await registerUser(fallbackProfile);
-    } else {
-      navigateTo('dashboard');
+    authFlowLockRef.current = true;
+    try {
+      const cred = await signInWithCustomToken(auth, customToken);
+      const fbUser = cred.user;
+      setFirebaseUser(fbUser);
+
+      // Clear any previous user's in-memory workspace state when switching accounts
+      if (user && user.id !== fbUser.uid) {
+        setUser(null);
+        setMessages([createWelcomeMessage('friend')]);
+        setConversations({ friend: [], soulmate: [], tutor: [], guide: [] });
+        setActiveConversationId({ friend: null, soulmate: null, tutor: null, guide: null });
+        setTotalBricksEarned(0);
+        setCurrentHouse(null);
+        setCompletedHouses([]);
+        setMoodRecords([]);
+      }
+
+      const exists = await loadUserWorkspaceFromFirestore(fbUser.uid);
+      if (!exists) {
+        await registerUser(
+          fallbackProfile || {
+            id: fbUser.uid,
+            fullName: fbUser.displayName || 'Traveler',
+            email: fbUser.email || '',
+            age: 21,
+            isEmailVerified: true,
+          }
+        );
+      } else {
+        navigateTo('dashboard');
+      }
+    } finally {
+      authFlowLockRef.current = false;
     }
   };
 

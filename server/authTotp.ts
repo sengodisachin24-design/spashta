@@ -105,12 +105,50 @@ export interface AuthUserSummary {
   providerIds: string[];
 }
 
+export const PUBLIC_AUTH_UNAVAILABLE_MSG =
+  'Sign-in is temporarily unavailable. Please try again later.';
+
+export type RuntimeEnvironment = 'local_node' | 'google_cloud' | 'hosted_container';
+
+export function detectRuntimeEnvironment(): RuntimeEnvironment {
+  if (
+    process.env.K_SERVICE ||
+    process.env.CLOUD_RUN_JOB ||
+    process.env.GAE_APPLICATION ||
+    process.env.GOOGLE_CLOUD_PROJECT
+  ) {
+    return 'google_cloud';
+  }
+  if (
+    process.env.VERCEL ||
+    process.env.RENDER ||
+    process.env.RAILWAY_ENVIRONMENT ||
+    process.env.FLY_APP_NAME
+  ) {
+    return 'hosted_container';
+  }
+  return 'local_node';
+}
+
+function sanitizeLogErrorMessage(raw: string): string {
+  return raw
+    .replace(/https:\/\/console\.cloud\.google\.com\/iam-admin\/troubleshooter[^\s;)]+/gi, '[troubleshooter-url-redacted]')
+    .replace(/-----BEGIN[^-]+-----[\s\S]*?-----END[^-]+-----/g, '[private-key-redacted]')
+    .trim();
+}
+
 export interface AdminCapabilityStatus {
   firebaseAdminInitialized: boolean;
   customTokenReady: boolean;
   totpEncryptionReady: boolean;
+  sessionSecretReady: boolean;
+  secretsDistinct: boolean;
   legacyMigrationEmailReady: boolean;
   credentialSource: 'service_account' | 'application_default' | 'unconfigured';
+  runtimeEnvironment: RuntimeEnvironment;
+  projectId: string;
+  frontendProjectId: string;
+  projectMatch: boolean;
   blockerMessage: string | null;
 }
 
@@ -129,9 +167,17 @@ export interface AuthBackendPort {
       allow: boolean;
       nextRecord?: TotpCredentialRecord;
       errorStatus?: number;
+      errorCode?: string;
+      errorField?: 'email' | 'code' | 'form';
       errorMessage?: string;
     }>
-  ): Promise<{ allow: boolean; errorStatus?: number; errorMessage?: string }>;
+  ): Promise<{
+    allow: boolean;
+    errorStatus?: number;
+    errorCode?: string;
+    errorField?: 'email' | 'code' | 'form';
+    errorMessage?: string;
+  }>;
   getPendingEnrollment(uid: string): Promise<PendingEnrollmentRecord | null>;
   savePendingEnrollment(record: PendingEnrollmentRecord): Promise<void>;
   deletePendingEnrollment(uid: string): Promise<void>;
@@ -290,17 +336,127 @@ function mapFirebaseUser(u: UserRecord): AuthUserSummary {
   };
 }
 
+function parseServiceAccountFromEnv(): {
+  projectId?: string;
+  clientEmail?: string;
+  privateKey?: string;
+  parseError?: string;
+  sourceKind?: 'env_json' | 'env_pair' | 'gac_file';
+} {
+  // Option A: Full Service Account JSON (raw JSON or base64-encoded JSON)
+  const rawJsonEnv = cleanEnvSecret(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (rawJsonEnv && !isPlaceholderValue(rawJsonEnv)) {
+    try {
+      const jsonText = rawJsonEnv.startsWith('{')
+        ? rawJsonEnv
+        : Buffer.from(rawJsonEnv, 'base64').toString('utf8');
+      const parsed = JSON.parse(jsonText);
+      const pk = typeof parsed.private_key === 'string' ? parsed.private_key.replace(/\\n/g, '\n') : '';
+      if (parsed.client_email && isValidPemPrivateKey(pk)) {
+        return {
+          projectId: typeof parsed.project_id === 'string' ? parsed.project_id : undefined,
+          clientEmail: String(parsed.client_email).trim(),
+          privateKey: pk,
+          sourceKind: 'env_json',
+        };
+      }
+      return { parseError: 'FIREBASE_SERVICE_ACCOUNT_JSON is missing client_email or valid private_key.' };
+    } catch {
+      return { parseError: 'FIREBASE_SERVICE_ACCOUNT_JSON could not be parsed as valid JSON.' };
+    }
+  }
+
+  // Option B: Separate FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY
+  const clientEmail = cleanEnvSecret(process.env.FIREBASE_CLIENT_EMAIL);
+  const rawPk = cleanEnvSecret(process.env.FIREBASE_PRIVATE_KEY);
+  const privateKey = rawPk ? rawPk.replace(/\\n/g, '\n') : '';
+
+  if (clientEmail && !isPlaceholderValue(clientEmail) && isValidPemPrivateKey(privateKey)) {
+    const emailDomain = clientEmail.split('@')[1] || '';
+    const inferredProjectId = emailDomain.endsWith('.iam.gserviceaccount.com')
+      ? emailDomain.slice(0, -'.iam.gserviceaccount.com'.length)
+      : undefined;
+    return { projectId: inferredProjectId, clientEmail, privateKey, sourceKind: 'env_pair' };
+  }
+
+  // Option C: Local Service Account JSON file pointed to by GOOGLE_APPLICATION_CREDENTIALS
+  const gacPath = cleanEnvSecret(process.env.GOOGLE_APPLICATION_CREDENTIALS);
+  if (gacPath && !isPlaceholderValue(gacPath) && fs.existsSync(gacPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(gacPath, 'utf8'));
+      const pk = typeof parsed.private_key === 'string' ? parsed.private_key.replace(/\\n/g, '\n') : '';
+      if (parsed.type === 'service_account' && parsed.client_email && isValidPemPrivateKey(pk)) {
+        return {
+          projectId: typeof parsed.project_id === 'string' ? parsed.project_id : undefined,
+          clientEmail: String(parsed.client_email).trim(),
+          privateKey: pk,
+          sourceKind: 'gac_file',
+        };
+      }
+    } catch {
+      // Allow applicationDefault() fallback for non-service-account ADC files (e.g., Workload Identity)
+    }
+  }
+
+  return {};
+}
+
+async function resolveMetadataRuntimePrincipal(): Promise<string | null> {
+  try {
+    const res = await fetch(
+      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email',
+      {
+        headers: { 'Metadata-Flavor': 'Google' },
+        signal: AbortSignal.timeout(800),
+      }
+    );
+    if (!res.ok) return null;
+    const text = (await res.text()).trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+}
+
 export function initProductionFirebaseAdmin(): {
   app: App | null;
   db: Firestore | null;
   source: 'service_account' | 'application_default' | 'unconfigured';
+  projectId: string;
+  frontendProjectId: string;
+  projectMatch: boolean;
   error: string | null;
 } {
   const appletCfg = readFirebaseAppletConfig();
-  const projectId =
-    cleanEnvSecret(process.env.FIREBASE_PROJECT_ID) || appletCfg.projectId || 'utility-team-hlvvl';
+  const frontendProjectId = appletCfg.projectId || 'spashta-d1f5a';
+  const saFromEnv = parseServiceAccountFromEnv();
+  const envProjectId = cleanEnvSecret(process.env.FIREBASE_PROJECT_ID);
+  const projectId = envProjectId || saFromEnv.projectId || frontendProjectId;
   const databaseId =
     cleanEnvSecret(process.env.FIREBASE_DATABASE_ID) || appletCfg.firestoreDatabaseId || '(default)';
+
+  // Enforce strict project parity between backend Admin SDK and frontend firebase-applet-config.json
+  const projectMismatch =
+    (Boolean(envProjectId) && envProjectId !== frontendProjectId) ||
+    (Boolean(saFromEnv.projectId) && saFromEnv.projectId !== frontendProjectId);
+
+  if (projectMismatch) {
+    cachedInitError = `Firebase project ID mismatch: backend resolves '${projectId}' / service account '${saFromEnv.projectId || projectId}' while frontend uses '${frontendProjectId}'.`;
+    console.error(`[FIREBASE ADMIN] ${cachedInitError}`);
+    return {
+      app: null,
+      db: null,
+      source: 'unconfigured',
+      projectId,
+      frontendProjectId,
+      projectMatch: false,
+      error: cachedInitError,
+    };
+  }
+
+  if (saFromEnv.parseError) {
+    console.warn(`[FIREBASE ADMIN] ${saFromEnv.parseError}`);
+  }
 
   if (cachedAdminApp) {
     try {
@@ -308,12 +464,23 @@ export function initProductionFirebaseAdmin(): {
         databaseId && databaseId !== '(default)'
           ? getFirestore(cachedAdminApp, databaseId)
           : getFirestore(cachedAdminApp);
-      return { app: cachedAdminApp, db, source: cachedCredentialSource, error: null };
+      return {
+        app: cachedAdminApp,
+        db,
+        source: cachedCredentialSource,
+        projectId,
+        frontendProjectId,
+        projectMatch: true,
+        error: null,
+      };
     } catch (err) {
       return {
         app: cachedAdminApp,
         db: null,
         source: cachedCredentialSource,
+        projectId,
+        frontendProjectId,
+        projectMatch: true,
         error: err instanceof Error ? err.message : String(err),
       };
     }
@@ -326,17 +493,18 @@ export function initProductionFirebaseAdmin(): {
       databaseId && databaseId !== '(default)'
         ? getFirestore(cachedAdminApp, databaseId)
         : getFirestore(cachedAdminApp);
-    return { app: cachedAdminApp, db, source: cachedCredentialSource, error: null };
+    return {
+      app: cachedAdminApp,
+      db,
+      source: cachedCredentialSource,
+      projectId,
+      frontendProjectId,
+      projectMatch: true,
+      error: null,
+    };
   }
 
-  const clientEmail = cleanEnvSecret(process.env.FIREBASE_CLIENT_EMAIL);
-  const rawPk = cleanEnvSecret(process.env.FIREBASE_PRIVATE_KEY);
-  const privateKey = rawPk ? rawPk.replace(/\\n/g, '\n') : '';
-
-  const hasValidServiceAccount =
-    !!clientEmail && !isPlaceholderValue(clientEmail) && isValidPemPrivateKey(privateKey);
-
-  if (hasValidServiceAccount) {
+  if (saFromEnv.clientEmail && saFromEnv.privateKey) {
     try {
       cachedAdminApp =
         existingApps.length > 0
@@ -344,8 +512,8 @@ export function initProductionFirebaseAdmin(): {
           : initializeApp({
               credential: cert({
                 projectId,
-                clientEmail,
-                privateKey,
+                clientEmail: saFromEnv.clientEmail,
+                privateKey: saFromEnv.privateKey,
               }),
               projectId,
             });
@@ -355,24 +523,44 @@ export function initProductionFirebaseAdmin(): {
         databaseId && databaseId !== '(default)'
           ? getFirestore(cachedAdminApp, databaseId)
           : getFirestore(cachedAdminApp);
-      console.log(`[FIREBASE ADMIN] Initialized via Service Account for project ${projectId}`);
-      return { app: cachedAdminApp, db, source: 'service_account', error: null };
+      console.log(`[FIREBASE ADMIN] Initialized via local Service Account signing (project=${projectId})`);
+      return {
+        app: cachedAdminApp,
+        db,
+        source: 'service_account',
+        projectId,
+        frontendProjectId,
+        projectMatch: true,
+        error: null,
+      };
     } catch (err) {
       cachedInitError = err instanceof Error ? err.message : String(err);
-      console.warn('[FIREBASE ADMIN] Service account initialization failed:', cachedInitError);
-      return { app: null, db: null, source: 'unconfigured', error: cachedInitError };
+      console.warn('[FIREBASE ADMIN] Service account initialization failed:', sanitizeLogErrorMessage(cachedInitError));
+      return {
+        app: null,
+        db: null,
+        source: 'unconfigured',
+        projectId,
+        frontendProjectId,
+        projectMatch: true,
+        error: cachedInitError,
+      };
     }
   }
 
-  // Check for Google Cloud host or explicit GOOGLE_APPLICATION_CREDENTIALS ADC
-  const hasAdcHint = Boolean(
-    cleanEnvSecret(process.env.GOOGLE_APPLICATION_CREDENTIALS) ||
-      process.env.K_SERVICE ||
-      process.env.GAE_APPLICATION ||
-      process.env.CLOUD_RUN_JOB
-  );
+  // Check for Google Cloud host or non-key GOOGLE_APPLICATION_CREDENTIALS ADC (e.g. Workload Identity)
+  const runtimeEnv = detectRuntimeEnvironment();
+  const hasExternalAdc = Boolean(cleanEnvSecret(process.env.GOOGLE_APPLICATION_CREDENTIALS));
+  if (runtimeEnv === 'google_cloud' || hasExternalAdc) {
+    const explicitSaId = cleanEnvSecret(process.env.FIREBASE_SERVICE_ACCOUNT_ID);
+    const clientEmailHint = cleanEnvSecret(process.env.FIREBASE_CLIENT_EMAIL);
+    const adcServiceAccountId =
+      explicitSaId && !isPlaceholderValue(explicitSaId)
+        ? explicitSaId
+        : clientEmailHint && !isPlaceholderValue(clientEmailHint)
+        ? clientEmailHint
+        : undefined;
 
-  if (hasAdcHint) {
     try {
       cachedAdminApp =
         existingApps.length > 0
@@ -380,6 +568,7 @@ export function initProductionFirebaseAdmin(): {
           : initializeApp({
               credential: applicationDefault(),
               projectId,
+              ...(adcServiceAccountId ? { serviceAccountId: adcServiceAccountId } : {}),
             });
       cachedCredentialSource = 'application_default';
       cachedInitError = null;
@@ -387,19 +576,43 @@ export function initProductionFirebaseAdmin(): {
         databaseId && databaseId !== '(default)'
           ? getFirestore(cachedAdminApp, databaseId)
           : getFirestore(cachedAdminApp);
-      console.log(`[FIREBASE ADMIN] Initialized via Application Default Credentials (${projectId})`);
-      return { app: cachedAdminApp, db, source: 'application_default', error: null };
+      console.log(`[FIREBASE ADMIN] Initialized via Google Application Default Credentials (project=${projectId})`);
+      return {
+        app: cachedAdminApp,
+        db,
+        source: 'application_default',
+        projectId,
+        frontendProjectId,
+        projectMatch: true,
+        error: null,
+      };
     } catch (err) {
       cachedInitError = err instanceof Error ? err.message : String(err);
-      console.warn('[FIREBASE ADMIN] ADC initialization failed:', cachedInitError);
-      return { app: null, db: null, source: 'unconfigured', error: cachedInitError };
+      console.warn('[FIREBASE ADMIN] ADC initialization failed:', sanitizeLogErrorMessage(cachedInitError));
+      return {
+        app: null,
+        db: null,
+        source: 'unconfigured',
+        projectId,
+        frontendProjectId,
+        projectMatch: true,
+        error: cachedInitError,
+      };
     }
   }
 
   cachedCredentialSource = 'unconfigured';
   cachedInitError =
-    'Firebase Admin service account credentials are missing or placeholder in .env (FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY).';
-  return { app: null, db: null, source: 'unconfigured', error: cachedInitError };
+    'Firebase Admin private service account credentials are not configured (FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY, or FIREBASE_SERVICE_ACCOUNT_JSON).';
+  return {
+    app: null,
+    db: null,
+    source: 'unconfigured',
+    projectId,
+    frontendProjectId,
+    projectMatch: true,
+    error: cachedInitError,
+  };
 }
 
 export class ProductionFirebaseAuthPort implements AuthBackendPort {
@@ -415,15 +628,20 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
     if (!app || !db) {
       throw new Error(
         error ||
-          'Firebase Admin SDK is not configured. Add FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY to .env.'
+          'Firebase Admin SDK is not configured.'
       );
     }
     return { app, db };
   }
 
   async getCapabilityStatus(): Promise<AdminCapabilityStatus> {
-    const { app, source, error } = initProductionFirebaseAdmin();
+    const adminInit = initProductionFirebaseAdmin();
+    const { app, source, projectId, frontendProjectId, projectMatch, error } = adminInit;
+    const runtimeEnvironment = detectRuntimeEnvironment();
+    const rawSessionSecret = cleanEnvSecret(process.env.SESSION_SECRET);
+    const sessionSecretReady = Boolean(rawSessionSecret && !isPlaceholderValue(rawSessionSecret) && rawSessionSecret.length >= 32);
     const enc = resolveTotpEncryptionKey();
+    const secretsDistinct = enc.ready && sessionSecretReady && cleanEnvSecret(process.env.TOTP_ENCRYPTION_KEY) !== rawSessionSecret;
     const legacyEmailReady = isMigrationSmtpConfigured();
 
     if (!app) {
@@ -431,11 +649,15 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
         firebaseAdminInitialized: false,
         customTokenReady: false,
         totpEncryptionReady: enc.ready,
+        sessionSecretReady,
+        secretsDistinct,
         legacyMigrationEmailReady: legacyEmailReady,
         credentialSource: source,
-        blockerMessage:
-          error ||
-          'Firebase Admin credentials (FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY) are required to issue Authenticator login sessions.',
+        runtimeEnvironment,
+        projectId,
+        frontendProjectId,
+        projectMatch,
+        blockerMessage: error || 'Firebase Admin SDK unconfigured.',
       };
     }
 
@@ -445,11 +667,29 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
         await getAuth(app).createCustomToken('__spashta_probe__', { probe: true });
         this.customTokenProbe = { checkedAt: now, ok: true, error: null };
       } catch (probeErr) {
-        const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+        const rawMsg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+        const sanitized = sanitizeLogErrorMessage(rawMsg);
+        const runtimePrincipal =
+          source === 'application_default' && runtimeEnvironment === 'google_cloud'
+            ? await resolveMetadataRuntimePrincipal()
+            : null;
+        const explicitSa = cleanEnvSecret(process.env.FIREBASE_SERVICE_ACCOUNT_ID);
+        const signingServiceAccount =
+          explicitSa && !isPlaceholderValue(explicitSa)
+            ? explicitSa
+            : runtimePrincipal || 'unresolved-service-account';
+        console.error(
+          `[FIREBASE ADMIN PROBE FAILED] runtime=${runtimeEnvironment} credentialSource=${source} project=${projectId} runtimePrincipal=${runtimePrincipal || 'local'} signingServiceAccount=${signingServiceAccount} details=${sanitized}`
+        );
+        if (sanitized.includes('signBlob') || sanitized.includes('IAM')) {
+          console.error(
+            `[FIREBASE ADMIN REMEDIATION] Grant 'roles/iam.serviceAccountTokenCreator' on service account '${signingServiceAccount}' to principal '${runtimePrincipal || signingServiceAccount}', OR configure FIREBASE_SERVICE_ACCOUNT_JSON / FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY for local in-process RSA token signing.`
+          );
+        }
         this.customTokenProbe = {
           checkedAt: now,
           ok: false,
-          error: `Firebase custom-token signing unavailable (${msg}).`,
+          error: sanitized,
         };
       }
     }
@@ -464,8 +704,14 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
       firebaseAdminInitialized: true,
       customTokenReady: this.customTokenProbe.ok,
       totpEncryptionReady: enc.ready,
+      sessionSecretReady,
+      secretsDistinct,
       legacyMigrationEmailReady: legacyEmailReady,
       credentialSource: source,
+      runtimeEnvironment,
+      projectId,
+      frontendProjectId,
+      projectMatch,
       blockerMessage: blocker,
     };
   }
@@ -516,7 +762,8 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
 
   async saveCredential(record: TotpCredentialRecord): Promise<void> {
     const { db } = this.requireAdmin();
-    await db.collection('auth_totp_credentials').doc(record.uid).set(record);
+    const clean = Object.fromEntries(Object.entries(record).filter(([, v]) => v !== undefined));
+    await db.collection('auth_totp_credentials').doc(record.uid).set(clean);
   }
 
   async runLoginUpdateTransaction(
@@ -525,9 +772,17 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
       allow: boolean;
       nextRecord?: TotpCredentialRecord;
       errorStatus?: number;
+      errorCode?: string;
+      errorField?: 'email' | 'code' | 'form';
       errorMessage?: string;
     }>
-  ): Promise<{ allow: boolean; errorStatus?: number; errorMessage?: string }> {
+  ): Promise<{
+    allow: boolean;
+    errorStatus?: number;
+    errorCode?: string;
+    errorField?: 'email' | 'code' | 'form';
+    errorMessage?: string;
+  }> {
     const { db } = this.requireAdmin();
     const docRef = db.collection('auth_totp_credentials').doc(uid);
 
@@ -536,11 +791,16 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
       const current = snap.exists ? (snap.data() as TotpCredentialRecord) : null;
       const decision = await updater(current);
       if (decision.nextRecord) {
-        tx.set(docRef, decision.nextRecord);
+        const cleanNext = Object.fromEntries(
+          Object.entries(decision.nextRecord).filter(([, v]) => v !== undefined)
+        );
+        tx.set(docRef, cleanNext);
       }
       return {
         allow: decision.allow,
         errorStatus: decision.errorStatus,
+        errorCode: decision.errorCode,
+        errorField: decision.errorField,
         errorMessage: decision.errorMessage,
       };
     });
@@ -555,7 +815,8 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
 
   async savePendingEnrollment(record: PendingEnrollmentRecord): Promise<void> {
     const { db } = this.requireAdmin();
-    await db.collection('auth_pending_enrollments').doc(record.uid).set(record);
+    const clean = Object.fromEntries(Object.entries(record).filter(([, v]) => v !== undefined));
+    await db.collection('auth_pending_enrollments').doc(record.uid).set(clean);
   }
 
   async deletePendingEnrollment(uid: string): Promise<void> {
@@ -594,15 +855,30 @@ export class ProductionFirebaseAuthPort implements AuthBackendPort {
       });
       return { success: true };
     } catch (err) {
+      console.warn(
+        '[SPASHTA MIGRATION SMTP] Send failed:',
+        sanitizeLogErrorMessage(err instanceof Error ? err.message : String(err))
+      );
       return {
         success: false,
-        error: `Failed to send migration email: ${err instanceof Error ? err.message : String(err)}`,
+        error: 'Unable to send migration email right now. Please try again later.',
       };
     }
   }
 
   public getLegacyOtpMap() {
     return this.legacyMigrationOtps;
+  }
+}
+
+export async function logAuthStartupDiagnostics(): Promise<void> {
+  const port = new ProductionFirebaseAuthPort();
+  const status = await port.getCapabilityStatus();
+  console.log(
+    `[SPASHTA AUTH STARTUP] runtime=${status.runtimeEnvironment} credentialSource=${status.credentialSource} project=${status.projectId} frontendProject=${status.frontendProjectId} projectMatch=${status.projectMatch} customTokenReady=${status.customTokenReady} totpEncReady=${status.totpEncryptionReady} sessionSecretReady=${status.sessionSecretReady} secretsDistinct=${status.secretsDistinct}`
+  );
+  if (status.blockerMessage) {
+    console.warn(`[SPASHTA AUTH STARTUP BLOCKER] ${sanitizeLogErrorMessage(status.blockerMessage)}`);
   }
 }
 
@@ -674,6 +950,26 @@ async function verifyStandardTotp(
   return { valid: true, acceptedTimeStep };
 }
 
+async function isRecentlyExpiredTotp(
+  secret: string,
+  token: string,
+  nowSec: number
+): Promise<boolean> {
+  for (const offsetSec of [60, 90, 120, 150, 180]) {
+    const res = await verifyTotpToken({
+      secret,
+      token,
+      algorithm: 'sha1',
+      digits: 6,
+      period: 30,
+      epoch: nowSec - offsetSec,
+      epochTolerance: 0,
+    });
+    if (res.valid) return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Router Factory
 // ---------------------------------------------------------------------------
@@ -735,22 +1031,23 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
 
   async function ensureSystemReady(res: Response): Promise<{ keyBytes: Buffer } | null> {
     const status = await port.getCapabilityStatus();
-    if (!status.firebaseAdminInitialized || !status.customTokenReady) {
+    if (!status.firebaseAdminInitialized || !status.customTokenReady || !status.projectMatch) {
+      console.warn(
+        `[SPASHTA AUTH] Service unavailable (admin=${status.firebaseAdminInitialized}, customToken=${status.customTokenReady}, projectMatch=${status.projectMatch}, source=${status.credentialSource}, runtime=${status.runtimeEnvironment})`
+      );
       res.status(503).json({
-        error:
-          status.blockerMessage ||
-          'Firebase Admin SDK credentials are missing or invalid. Authenticator login cannot issue secure Firebase sessions until configured.',
-        adminUnconfigured: true,
-        status,
+        error: PUBLIC_AUTH_UNAVAILABLE_MSG,
+        serviceUnavailable: true,
       });
       return null;
     }
 
     const enc = getEncKey();
     if (!enc.ready || !enc.keyBytes) {
+      console.warn('[SPASHTA AUTH] Service unavailable: TOTP encryption key not ready.');
       res.status(503).json({
-        error: enc.error || 'TOTP_ENCRYPTION_KEY is not configured securely on the server.',
-        encryptionUnconfigured: true,
+        error: PUBLIC_AUTH_UNAVAILABLE_MSG,
+        serviceUnavailable: true,
       });
       return null;
     }
@@ -758,28 +1055,27 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
     return { keyBytes: enc.keyBytes };
   }
 
-  // GET /api/auth/status — Safe public server readiness probe (never exposes secrets)
+  // GET /api/auth/status — Safe public server readiness probe (NEVER exposes IAM IDs, URLs, or secrets)
   router.get('/status', async (_req: Request, res: Response) => {
     try {
       const status = await port.getCapabilityStatus();
       const enc = getEncKey();
+      const ready =
+        status.firebaseAdminInitialized &&
+        status.customTokenReady &&
+        status.projectMatch &&
+        enc.ready;
+
       return res.json({
-        ready: status.firebaseAdminInitialized && status.customTokenReady && enc.ready,
-        firebaseAdminInitialized: status.firebaseAdminInitialized,
-        customTokenReady: status.customTokenReady,
-        totpEncryptionReady: enc.ready,
+        ready,
         legacyMigrationEmailReady: status.legacyMigrationEmailReady,
-        credentialSource: status.credentialSource,
-        blockerMessage: !status.customTokenReady
-          ? status.blockerMessage
-          : !enc.ready
-          ? enc.error
-          : null,
+        publicMessage: ready ? null : PUBLIC_AUTH_UNAVAILABLE_MSG,
       });
     } catch (err) {
+      console.error('[SPASHTA AUTH] Status check failed:', err instanceof Error ? err.message : 'error');
       return res.status(500).json({
         ready: false,
-        error: err instanceof Error ? err.message : 'Unable to evaluate auth readiness.',
+        publicMessage: PUBLIC_AUTH_UNAVAILABLE_MSG,
       });
     }
   });
@@ -1030,7 +1326,6 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
       await port.deletePendingEnrollment(user.uid);
 
       const customToken = await port.createCustomToken(user.uid, {
-        email_verified: true,
         auth_method: 'totp_enrolled',
       });
 
@@ -1063,7 +1358,9 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
     const ip = extractClientIp(req);
     if (!checkIpLimit(ip)) {
       return res.status(429).json({
-        error: 'Too many login attempts from this network. Please wait 15 minutes and try again.',
+        error: 'Too many attempts. Please wait 15 minutes and try again.',
+        errorCode: 'too_many_attempts',
+        field: 'form',
       });
     }
 
@@ -1071,22 +1368,29 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
     const code = typeof req.body?.code === 'string' ? req.body.code.trim().replace(/\s+/g, '') : '';
 
     if (!emailRaw || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)) {
-      return res.status(400).json({ error: 'Please enter a valid registered email address.' });
+      return res.status(400).json({
+        error: 'Enter a valid registered email address.',
+        errorCode: 'invalid_email',
+        field: 'email',
+      });
     }
     if (!/^\d{6}$/.test(code)) {
-      return res.status(400).json({ error: 'Open Microsoft Authenticator and enter your current 6-digit code.' });
+      return res.status(400).json({
+        error: 'Enter the 6-digit code from Microsoft Authenticator.',
+        errorCode: 'invalid_code',
+        field: 'code',
+      });
     }
 
     const ready = await ensureSystemReady(res);
     if (!ready) return;
 
-    const genericInvalidMsg =
-      'Invalid email or Authenticator code. Please verify your email and current 6-digit code, or use a recovery code.';
-
     try {
       if (checkPhantomAccountLock(emailRaw)) {
         return res.status(429).json({
-          error: 'Too many failed attempts for this account. Login is temporarily locked for 15 minutes.',
+          error: 'Too many failed attempts. Please wait 15 minutes or use a recovery code.',
+          errorCode: 'too_many_attempts',
+          field: 'form',
         });
       }
 
@@ -1095,8 +1399,17 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
         const locked = recordPhantomAccountFailure(emailRaw);
         return res.status(locked ? 429 : 401).json({
           error: locked
-            ? 'Too many failed attempts for this account. Login is temporarily locked for 15 minutes.'
-            : genericInvalidMsg,
+            ? 'Too many failed attempts. Please wait 15 minutes and try again.'
+            : 'No enrolled account found for this email.',
+          errorCode: locked ? 'too_many_attempts' : 'not_enrolled',
+          field: locked ? 'form' : 'email',
+        });
+      }
+      if (!user.emailVerified) {
+        return res.status(403).json({
+          error: 'Please verify your email address before signing in.',
+          errorCode: 'not_enrolled',
+          field: 'email',
         });
       }
 
@@ -1108,10 +1421,12 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
           const locked = recordPhantomAccountFailure(emailRaw);
           return {
             allow: false,
-            errorStatus: locked ? 429 : 401,
+            errorStatus: locked ? 429 : 403,
+            errorCode: locked ? 'too_many_attempts' : 'not_enrolled',
+            errorField: locked ? ('form' as const) : ('email' as const),
             errorMessage: locked
-              ? 'Too many failed attempts for this account. Login is temporarily locked for 15 minutes.'
-              : genericInvalidMsg,
+              ? 'Too many failed attempts. Please wait 15 minutes and try again.'
+              : 'Microsoft Authenticator is not set up for this account yet.',
           };
         }
 
@@ -1119,7 +1434,9 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
           return {
             allow: false,
             errorStatus: 429,
-            errorMessage: 'Too many failed attempts for this account. Login is temporarily locked for 15 minutes.',
+            errorCode: 'too_many_attempts',
+            errorField: 'form' as const,
+            errorMessage: 'Too many failed attempts. Wait 15 minutes or use a recovery code.',
           };
         }
 
@@ -1131,7 +1448,9 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
           return {
             allow: false,
             errorStatus: 401,
-            errorMessage: 'This Authenticator code was already used. Wait for the next 6-digit code.',
+            errorCode: 'expired_code',
+            errorField: 'code' as const,
+            errorMessage: 'This code was already used. Wait for the next 6-digit code.',
           };
         }
 
@@ -1145,6 +1464,26 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
         if (!verifyRes.valid || verifyRes.acceptedTimeStep === null) {
           const nextFailures = (cred.failedAttempts || 0) + 1;
           const lockedUntil = nextFailures >= 5 ? now + 15 * 60 * 1000 : null;
+          let errorCode = 'invalid_code';
+          let errorMessage = 'Invalid 6-digit code. Check Microsoft Authenticator and try again.';
+
+          if (lockedUntil) {
+            errorCode = 'too_many_attempts';
+            errorMessage = 'Too many failed attempts. Wait 15 minutes or use a recovery code.';
+          } else {
+            const recentExpired = await isRecentlyExpiredTotp(secret, code, nowSec);
+            if (recentExpired) {
+              errorCode = 'expired_code';
+              errorMessage = 'This code has expired. Enter the newest 6-digit code.';
+            } else {
+              const replayCheck = await verifyStandardTotp(secret, code, nowSec);
+              if (replayCheck.valid) {
+                errorCode = 'expired_code';
+                errorMessage = 'This code was already used. Wait for the next 6-digit code.';
+              }
+            }
+          }
+
           return {
             allow: false,
             nextRecord: {
@@ -1154,9 +1493,9 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
               updatedAt: new Date(now).toISOString(),
             },
             errorStatus: lockedUntil ? 429 : 401,
-            errorMessage: lockedUntil
-              ? 'Too many incorrect codes. Account login temporarily locked for 15 minutes — you may also wait or use a saved recovery code later.'
-              : genericInvalidMsg,
+            errorCode,
+            errorField: lockedUntil ? ('form' as const) : ('code' as const),
+            errorMessage,
           };
         }
 
@@ -1174,12 +1513,13 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
 
       if (!txResult.allow) {
         return res.status(txResult.errorStatus || 401).json({
-          error: txResult.errorMessage || genericInvalidMsg,
+          error: txResult.errorMessage || 'Invalid 6-digit Authenticator code.',
+          errorCode: txResult.errorCode || 'invalid_code',
+          field: txResult.errorField || 'code',
         });
       }
 
       const customToken = await port.createCustomToken(user.uid, {
-        email_verified: true,
         auth_method: 'totp',
       });
 
@@ -1192,8 +1532,13 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
         customToken,
       });
     } catch (err) {
-      console.warn('[SPASHTA TOTP] login error:', err instanceof Error ? err.message : 'error');
-      return res.status(500).json({ error: 'Unable to verify Authenticator code right now.' });
+      console.warn('[SPASHTA TOTP] login error:', sanitizeLogErrorMessage(err instanceof Error ? err.message : 'error'));
+      return res.status(503).json({
+        error: PUBLIC_AUTH_UNAVAILABLE_MSG,
+        errorCode: 'service_unavailable',
+        field: 'form',
+        serviceUnavailable: true,
+      });
     }
   });
 
@@ -1230,6 +1575,11 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
         const locked = recordPhantomAccountFailure(emailRaw);
         return res.status(locked ? 429 : 401).json({
           error: locked ? 'Recovery attempts temporarily locked for 15 minutes.' : genericMsg,
+        });
+      }
+      if (!user.emailVerified) {
+        return res.status(403).json({
+          error: 'Please verify your email address before recovering access.',
         });
       }
 
@@ -1294,7 +1644,6 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
       }
 
       const customToken = await port.createCustomToken(user.uid, {
-        email_verified: true,
         auth_method: 'recovery_code',
       });
 
@@ -1511,7 +1860,6 @@ export function createTotpAuthRouter(options: TotpRouterOptions = {}): express.R
 
     await port.setEmailVerified(record.uid);
     const customToken = await port.createCustomToken(record.uid, {
-      email_verified: true,
       auth_method: 'legacy_migration',
     });
 

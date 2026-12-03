@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import {
-  Sparkles,
   Mail,
   User,
   Calendar,
@@ -9,9 +8,6 @@ import {
   CheckCircle2,
   AlertCircle,
   RefreshCw,
-  Info,
-  LogIn,
-  UserPlus,
   KeyRound,
   QrCode,
   Copy,
@@ -19,6 +15,8 @@ import {
   Lock,
   Smartphone,
   ArrowLeft,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { SpashtaMascot } from '../components/mascot/SpashtaMascot';
@@ -34,11 +32,8 @@ type AuthStep =
 
 interface AuthServerStatus {
   ready: boolean;
-  firebaseAdminInitialized?: boolean;
-  customTokenReady?: boolean;
-  totpEncryptionReady?: boolean;
   legacyMigrationEmailReady?: boolean;
-  blockerMessage?: string | null;
+  publicMessage?: string | null;
 }
 
 interface PendingSessionHandoff {
@@ -52,6 +47,43 @@ interface PendingSessionHandoff {
     guardianConsentGiven?: boolean;
     isEmailVerified?: boolean;
   };
+}
+
+interface FieldErrors {
+  fullName?: string;
+  age?: string;
+  guardianEmail?: string;
+  guardianConsent?: string;
+  email?: string;
+  password?: string;
+  code?: string;
+  recoveryCode?: string;
+  form?: string;
+}
+
+const SERVICE_UNAVAILABLE_TEXT = 'Sign-in is temporarily unavailable. Please try again later.';
+
+function sanitizeUiError(raw?: string | null, fallback = SERVICE_UNAVAILABLE_TEXT): string {
+  if (!raw || !raw.trim()) return fallback;
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('signblob') ||
+    lower.includes('console.cloud.google') ||
+    lower.includes('troubleshooter') ||
+    lower.includes('serviceaccount') ||
+    lower.includes('service_account') ||
+    lower.includes('firebase admin') ||
+    lower.includes('private key') ||
+    lower.includes('private_key') ||
+    lower.includes('totp_encryption_key') ||
+    lower.includes('applicationdefault') ||
+    lower.includes('iam.serviceaccounts') ||
+    lower.includes('invalid-custom-token') ||
+    lower.includes('custom token')
+  ) {
+    return SERVICE_UNAVAILABLE_TEXT;
+  }
+  return raw;
 }
 
 export const WelcomePage: React.FC = () => {
@@ -69,30 +101,30 @@ export const WelcomePage: React.FC = () => {
     completeTotpSession,
   } = useApp();
 
-  // Tab: 'login' (default for returning users) or 'signup'
+  // Tabs & Navigation
   const [authTab, setAuthTab] = useState<'login' | 'signup'>('login');
   const [step, setStep] = useState<AuthStep>('details');
 
   // Server capability readiness
   const [serverStatus, setServerStatus] = useState<AuthServerStatus | null>(null);
 
-  // Registration & Login fields
+  // Form fields
   const [fullName, setFullName] = useState('');
   const [age, setAge] = useState<number | ''>(21);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
 
-  // Minor safety fields
+  // Minor protection fields
   const isMinor = typeof age === 'number' && age < 18;
   const [guardianEmail, setGuardianEmail] = useState('');
   const [guardianConsentGiven, setGuardianConsentGiven] = useState(false);
 
-  // TOTP verification state (normal login & enrollment confirm)
+  // TOTP & Recovery Inputs
   const [totpCode, setTotpCode] = useState('');
   const [recoveryCodeInput, setRecoveryCodeInput] = useState('');
 
-  // Short-lived Enrollment QR Session state (kept strictly in memory, never localStorage)
+  // Short-lived Enrollment Session State (memory only)
   const [enrollmentId, setEnrollmentId] = useState<string | null>(null);
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string | null>(null);
   const [manualEntryKey, setManualEntryKey] = useState<string | null>(null);
@@ -102,20 +134,20 @@ export const WelcomePage: React.FC = () => {
   const [isReenrollFlow, setIsReenrollFlow] = useState(false);
   const [isLegacyMigrationFlow, setIsLegacyMigrationFlow] = useState(false);
 
-  // Recovery codes confirmation
+  // Recovery Codes Setup Step
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [savedCodesConfirmed, setSavedCodesConfirmed] = useState(false);
   const [copiedCodes, setCopiedCodes] = useState(false);
   const [pendingSession, setPendingSession] = useState<PendingSessionHandoff | null>(null);
 
-  // Legacy Email OTP migration sub-state
+  // Legacy Migration Sub-state
   const [migrationEmail, setMigrationEmail] = useState('');
   const [migrationOtpCode, setMigrationOtpCode] = useState('');
   const [migrationOtpSent, setMigrationOtpSent] = useState(false);
 
-  // UI feedback
+  // Clean Inline Feedback & Loading
   const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState('');
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [successMessage, setSuccessMessage] = useState('');
 
   useEffect(() => {
@@ -137,12 +169,12 @@ export const WelcomePage: React.FC = () => {
     try {
       return text ? JSON.parse(text) : {};
     } catch {
-      return { error: `Server returned status ${res.status}. Please try again.` };
+      return { error: res.status >= 500 ? SERVICE_UNAVAILABLE_TEXT : 'Unexpected response. Please try again.' };
     }
   }
 
   const clearFeedback = () => {
-    setErrorMessage('');
+    setFieldErrors({});
     setSuccessMessage('');
   };
 
@@ -194,7 +226,12 @@ export const WelcomePage: React.FC = () => {
       setIsLoading(false);
 
       if (!res.ok) {
-        setErrorMessage(data.error || 'Could not start Microsoft Authenticator enrollment.');
+        setFieldErrors({
+          form:
+            res.status === 503 || data.serviceUnavailable
+              ? SERVICE_UNAVAILABLE_TEXT
+              : sanitizeUiError(data.error, 'Could not start Microsoft Authenticator setup.'),
+        });
         return false;
       }
 
@@ -211,7 +248,7 @@ export const WelcomePage: React.FC = () => {
       return true;
     } catch {
       setIsLoading(false);
-      setErrorMessage('Could not connect to server to generate your Authenticator QR code.');
+      setFieldErrors({ form: 'Network error. Check your connection and try again.' });
       return false;
     }
   };
@@ -224,12 +261,12 @@ export const WelcomePage: React.FC = () => {
     const cleanEmail = email.trim().toLowerCase();
     const cleanCode = totpCode.trim().replace(/\s+/g, '');
 
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      setErrorMessage('Please enter your registered email address.');
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setFieldErrors({ email: 'Enter a valid registered email address.' });
       return;
     }
     if (!/^\d{6}$/.test(cleanCode)) {
-      setErrorMessage('Open Microsoft Authenticator and enter your current six-digit code.');
+      setFieldErrors({ code: 'Enter the 6-digit code from Microsoft Authenticator.' });
       return;
     }
 
@@ -244,56 +281,74 @@ export const WelcomePage: React.FC = () => {
       const data = await safeParseResponse(res);
       if (!res.ok) {
         setIsLoading(false);
-        setErrorMessage(data.error || 'Invalid email or Authenticator code.');
+        const safeMsg =
+          res.status === 503 || data.serviceUnavailable
+            ? SERVICE_UNAVAILABLE_TEXT
+            : sanitizeUiError(data.error, 'Invalid email or Authenticator code.');
+
+        if (data.field === 'email' || data.errorCode === 'not_enrolled' || data.errorCode === 'invalid_email') {
+          setFieldErrors({ email: safeMsg });
+        } else if (
+          data.field === 'code' ||
+          data.errorCode === 'invalid_code' ||
+          data.errorCode === 'expired_code'
+        ) {
+          setFieldErrors({ code: safeMsg });
+        } else {
+          setFieldErrors({ form: safeMsg });
+        }
         return;
       }
 
+      setSuccessMessage('Verified! Opening your sanctuary...');
       await completeTotpSession(data.customToken);
       setIsLoading(false);
     } catch (err) {
       setIsLoading(false);
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to complete Authenticator login.');
+      setSuccessMessage('');
+      const msg = err instanceof Error ? err.message : '';
+      const isNetwork = msg.toLowerCase().includes('fetch') || msg.toLowerCase().includes('network');
+      setFieldErrors({
+        form: isNetwork
+          ? 'Network error. Check your internet connection and try again.'
+          : sanitizeUiError(msg, SERVICE_UNAVAILABLE_TEXT),
+      });
     }
   };
 
-  // SIGN UP STEP 1: Email + Password + Profile -> Firebase Email Verification Link
+  // SIGN UP STEP 1: Name, Email, Password, Age & Minor Consent -> Firebase Email Verification Link
   const handleSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     clearFeedback();
 
     const cleanEmail = email.trim().toLowerCase();
+    const nextErrors: FieldErrors = {};
+
     if (!fullName.trim()) {
-      setErrorMessage('Please enter your full name.');
-      return;
+      nextErrors.fullName = 'Please enter your full name.';
     }
-    if (!age || age < 10 || age > 115) {
-      setErrorMessage('Please enter a valid age (10 or above).');
-      return;
-    }
-    if (isMinor) {
-      if (!guardianEmail || !guardianEmail.includes('@')) {
-        setErrorMessage('Please provide a parent or legal guardian email address.');
-        return;
-      }
-      if (guardianEmail.trim().toLowerCase() === cleanEmail) {
-        setErrorMessage('Guardian email must be different from your own email.');
-        return;
-      }
-      if (!guardianConsentGiven) {
-        setErrorMessage('Please acknowledge parent/guardian consent & supervision before continuing.');
-        return;
-      }
-    }
-    if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
-      setErrorMessage('Please enter a valid email address.');
-      return;
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      nextErrors.email = 'Please enter a valid email address.';
     }
     if (password.length < 8) {
-      setErrorMessage('Please choose a password of at least 8 characters for account verification & recovery.');
-      return;
+      nextErrors.password = 'Password must be at least 8 characters.';
     }
-    if (password !== confirmPassword) {
-      setErrorMessage('Passwords do not match.');
+    if (!age || age < 10 || age > 115) {
+      nextErrors.age = 'Please enter a valid age (10–115).';
+    }
+    if (isMinor) {
+      if (!guardianEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guardianEmail.trim())) {
+        nextErrors.guardianEmail = 'Enter a valid parent or legal guardian email.';
+      } else if (guardianEmail.trim().toLowerCase() === cleanEmail) {
+        nextErrors.guardianEmail = 'Guardian email must differ from your own email.';
+      }
+      if (!guardianConsentGiven) {
+        nextErrors.guardianConsent = 'Confirm parent/guardian consent to continue.';
+      }
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
       return;
     }
 
@@ -301,24 +356,30 @@ export const WelcomePage: React.FC = () => {
     try {
       await signUpWithEmailPassword(cleanEmail, password, fullName.trim());
       setIsLoading(false);
-      setSuccessMessage(`A verification link was sent to ${cleanEmail}. Click it in your inbox, then continue below.`);
+      setSuccessMessage(`Verification link sent to ${cleanEmail}.`);
       setStep('verify_email');
     } catch (err: any) {
       setIsLoading(false);
-      const msg = err?.code || err?.message || String(err);
-      if (String(msg).includes('email-already-in-use')) {
-        setErrorMessage(
-          'An account with this email already exists. If it already uses Microsoft Authenticator, switch to Log In. If you created it recently and need to finish email verification/setup, use "Forgot or Resume Setup" under Log In.'
-        );
-      } else if (String(msg).includes('weak-password')) {
-        setErrorMessage('Please choose a stronger password (minimum 8 characters with letters and numbers).');
+      const code = String(err?.code || err?.message || '');
+      if (code.includes('email-already-in-use')) {
+        setFieldErrors({
+          email: 'This email already has an account. Try logging in or use Lost Device / Recover Account.',
+        });
+      } else if (code.includes('weak-password')) {
+        setFieldErrors({
+          password: 'Use a stronger password (at least 8 characters with letters and numbers).',
+        });
+      } else if (code.includes('network-request-failed')) {
+        setFieldErrors({ form: 'Network error. Check your connection and try again.' });
       } else {
-        setErrorMessage(`Registration failed: ${err instanceof Error ? err.message : String(err)}`);
+        setFieldErrors({
+          form: sanitizeUiError(err instanceof Error ? err.message : null, 'Could not create account right now.'),
+        });
       }
     }
   };
 
-  // SIGN UP STEP 2: Check Firebase email_verified and launch QR enrollment
+  // SIGN UP STEP 2: Check Firebase emailVerified and launch QR enrollment
   const handleConfirmEmailVerified = async () => {
     clearFeedback();
     setIsLoading(true);
@@ -326,9 +387,9 @@ export const WelcomePage: React.FC = () => {
       const status = await refreshAndCheckEmailVerified();
       if (!status.emailVerified || !status.idToken) {
         setIsLoading(false);
-        setErrorMessage(
-          'Your email is not verified yet. Please click the verification link sent to your inbox (check spam if needed), then click this button again.'
-        );
+        setFieldErrors({
+          form: 'Email is not verified yet. Open the link in your inbox, then click continue.',
+        });
         return;
       }
 
@@ -338,22 +399,24 @@ export const WelcomePage: React.FC = () => {
       });
     } catch (err) {
       setIsLoading(false);
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to check verification status.');
+      setFieldErrors({
+        form: sanitizeUiError(err instanceof Error ? err.message : null, 'Unable to verify email status.'),
+      });
     }
   };
 
-  // SIGN UP / MIGRATION / RE-ENROLL STEP 3: Confirm first 6-digit Microsoft Authenticator code
+  // STEP 3: Confirm first 6-digit Microsoft Authenticator setup code
   const handleVerifySetupCode = async (e: React.FormEvent) => {
     e.preventDefault();
     clearFeedback();
 
     const cleanCode = totpCode.trim().replace(/\s+/g, '');
     if (!/^\d{6}$/.test(cleanCode)) {
-      setErrorMessage('Enter the 6-digit code displayed in Microsoft Authenticator after scanning the QR code.');
+      setFieldErrors({ code: 'Enter the 6-digit code shown in Microsoft Authenticator.' });
       return;
     }
     if (!activeIdToken) {
-      setErrorMessage('Enrollment session expired. Please restart setup.');
+      setFieldErrors({ form: 'Setup session expired. Please restart setup.' });
       return;
     }
 
@@ -375,11 +438,17 @@ export const WelcomePage: React.FC = () => {
       setIsLoading(false);
 
       if (!res.ok) {
-        setErrorMessage(data.error || 'Could not verify setup code. Please check the active code.');
+        setFieldErrors({
+          code:
+            res.status === 503 || data.serviceUnavailable
+              ? undefined
+              : sanitizeUiError(data.error, 'Incorrect 6-digit setup code. Try the current code.'),
+          form: res.status === 503 || data.serviceUnavailable ? SERVICE_UNAVAILABLE_TEXT : undefined,
+        });
         return;
       }
 
-      // Clear sensitive QR state from UI immediately and present one-time recovery codes
+      // Clear temporary QR/key material immediately
       setQrCodeDataUrl(null);
       setManualEntryKey(null);
       setTotpCode('');
@@ -397,35 +466,39 @@ export const WelcomePage: React.FC = () => {
           isEmailVerified: true,
         },
       });
-      setSuccessMessage('Microsoft Authenticator verified! Save your one-time recovery codes before entering.');
+      setSuccessMessage('Microsoft Authenticator is linked!');
       setStep('recovery_codes');
     } catch {
       setIsLoading(false);
-      setErrorMessage('Network error while confirming Authenticator setup.');
+      setFieldErrors({ form: 'Network error while verifying setup code.' });
     }
   };
 
-  // STEP 4: User confirms recovery codes saved -> establish Firebase session
+  // STEP 4: Recovery Codes Saved -> Complete Authenticated Firebase Session
   const handleFinishWithSavedRecoveryCodes = async () => {
     clearFeedback();
     if (!savedCodesConfirmed) {
-      setErrorMessage('Please confirm that you have safely saved your recovery codes.');
+      setFieldErrors({ form: 'Please confirm that you saved your recovery codes.' });
       return;
     }
     if (!pendingSession?.customToken) {
-      setErrorMessage('Authentication session unavailable. Ensure Firebase Admin service credentials are configured.');
+      setFieldErrors({ form: SERVICE_UNAVAILABLE_TEXT });
       return;
     }
 
     setIsLoading(true);
     try {
+      setSuccessMessage('Entering your sanctuary...');
       await completeTotpSession(pendingSession.customToken, pendingSession.profileSeed);
       setRecoveryCodes([]);
       setPendingSession(null);
       setIsLoading(false);
     } catch (err) {
       setIsLoading(false);
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to establish authenticated session.');
+      setSuccessMessage('');
+      setFieldErrors({
+        form: sanitizeUiError(err instanceof Error ? err.message : null, SERVICE_UNAVAILABLE_TEXT),
+      });
     }
   };
 
@@ -436,7 +509,7 @@ export const WelcomePage: React.FC = () => {
       setCopiedCodes(true);
       setTimeout(() => setCopiedCodes(false), 2500);
     } catch {
-      // ignore clipboard restriction
+      // ignore
     }
   };
 
@@ -446,7 +519,7 @@ export const WelcomePage: React.FC = () => {
       `Account: ${email}`,
       `Generated: ${new Date().toISOString()}`,
       '',
-      'Store these codes safely offline. Each code can be used ONCE if you lose access to Microsoft Authenticator:',
+      'Store these codes safely offline. Each code works ONCE:',
       '',
       ...recoveryCodes.map((c, idx) => `${idx + 1}. ${c}`),
     ].join('\n');
@@ -467,11 +540,11 @@ export const WelcomePage: React.FC = () => {
 
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
-      setErrorMessage('Please enter your registered email address.');
+      setFieldErrors({ email: 'Enter your registered email address.' });
       return;
     }
     if (recoveryCodeInput.trim().length < 8) {
-      setErrorMessage('Please enter a valid one-time recovery code.');
+      setFieldErrors({ recoveryCode: 'Enter a valid 12-character recovery code.' });
       return;
     }
 
@@ -489,15 +562,24 @@ export const WelcomePage: React.FC = () => {
       const data = await safeParseResponse(res);
       if (!res.ok) {
         setIsLoading(false);
-        setErrorMessage(data.error || 'Invalid email or recovery code.');
+        setFieldErrors({
+          form:
+            res.status === 503 || data.serviceUnavailable
+              ? SERVICE_UNAVAILABLE_TEXT
+              : sanitizeUiError(data.error, 'Invalid email or recovery code.'),
+        });
         return;
       }
 
+      setSuccessMessage('Recovery code verified! Opening your sanctuary...');
       await completeTotpSession(data.customToken);
       setIsLoading(false);
     } catch (err) {
       setIsLoading(false);
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to recover account.');
+      setSuccessMessage('');
+      setFieldErrors({
+        form: sanitizeUiError(err instanceof Error ? err.message : null, SERVICE_UNAVAILABLE_TEXT),
+      });
     }
   };
 
@@ -508,7 +590,7 @@ export const WelcomePage: React.FC = () => {
 
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !password) {
-      setErrorMessage('Enter both your registered email and password.');
+      setFieldErrors({ form: 'Enter both your registered email and account password.' });
       return;
     }
 
@@ -517,7 +599,7 @@ export const WelcomePage: React.FC = () => {
       const authResult = await signInWithPasswordForRecovery(cleanEmail, password);
       if (!authResult.emailVerified) {
         setIsLoading(false);
-        setErrorMessage('Your email is not verified yet. Please click the verification link in your inbox first.');
+        setFieldErrors({ form: 'Please click the verification link in your inbox first.' });
         setStep('verify_email');
         return;
       }
@@ -529,17 +611,17 @@ export const WelcomePage: React.FC = () => {
       });
     } catch (err: any) {
       setIsLoading(false);
-      setErrorMessage(
-        err?.message?.includes('invalid-credential') || err?.code === 'auth/invalid-credential'
-          ? 'Incorrect email or password. Use "Send Password Reset Link" if you need to reset via your inbox.'
-          : err instanceof Error
-          ? err.message
-          : 'Unable to verify credentials.'
-      );
+      const isBadCreds =
+        err?.message?.includes('invalid-credential') || err?.code === 'auth/invalid-credential';
+      setFieldErrors({
+        form: isBadCreds
+          ? 'Incorrect email or password.'
+          : sanitizeUiError(err instanceof Error ? err.message : null, 'Unable to verify ownership.'),
+      });
     }
   };
 
-  // LEGACY MIGRATION PATH A: Google Sign-In Verification inside dedicated migration wizard
+  // LEGACY MIGRATION PATH A: Google Sign-In Verification inside dedicated recovery/migration flow
   const handleLegacyGoogleMigration = async () => {
     clearFeedback();
     setIsLoading(true);
@@ -557,7 +639,12 @@ export const WelcomePage: React.FC = () => {
       if (!checkRes.ok) {
         setIsLoading(false);
         setAuthFlowLocked(false);
-        setErrorMessage(checkData.error || 'Account cannot use Google migration.');
+        setFieldErrors({
+          form:
+            checkRes.status === 503 || checkData.serviceUnavailable
+              ? SERVICE_UNAVAILABLE_TEXT
+              : sanitizeUiError(checkData.error, 'Account cannot use Google migration.'),
+        });
         return;
       }
 
@@ -570,7 +657,9 @@ export const WelcomePage: React.FC = () => {
     } catch (err) {
       setIsLoading(false);
       setAuthFlowLocked(false);
-      setErrorMessage(err instanceof Error ? err.message : 'Google migration verification cancelled.');
+      setFieldErrors({
+        form: sanitizeUiError(err instanceof Error ? err.message : null, 'Google verification was cancelled.'),
+      });
     }
   };
 
@@ -580,7 +669,7 @@ export const WelcomePage: React.FC = () => {
     clearFeedback();
     const cleanEmail = migrationEmail.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
-      setErrorMessage('Enter your existing SPASHTA account email address.');
+      setFieldErrors({ email: 'Enter your existing registered email address.' });
       return;
     }
 
@@ -594,14 +683,19 @@ export const WelcomePage: React.FC = () => {
       const data = await safeParseResponse(res);
       setIsLoading(false);
       if (!res.ok) {
-        setErrorMessage(data.error || 'Could not start migration verification.');
+        setFieldErrors({
+          form:
+            res.status === 503 || data.serviceUnavailable
+              ? SERVICE_UNAVAILABLE_TEXT
+              : sanitizeUiError(data.error, 'Could not start account upgrade.'),
+        });
         return;
       }
       setMigrationOtpSent(true);
       setSuccessMessage('One-time migration code sent to your email.');
     } catch {
       setIsLoading(false);
-      setErrorMessage('Unable to reach migration server.');
+      setFieldErrors({ form: 'Network error. Please try again.' });
     }
   };
 
@@ -621,13 +715,13 @@ export const WelcomePage: React.FC = () => {
       const data = await safeParseResponse(res);
       if (!res.ok) {
         setIsLoading(false);
-        setErrorMessage(data.error || 'Invalid migration verification code.');
+        setFieldErrors({
+          code: sanitizeUiError(data.error, 'Invalid migration code.'),
+        });
         return;
       }
 
-      // Temporarily authenticate into existing Firebase UID strictly under migration lock to enroll TOTP
       const idToken = await signInWithMigrationToken(data.customToken);
-
       await startTotpEnrollmentCeremony(idToken, {
         reenroll: false,
         isLegacyMigration: true,
@@ -636,7 +730,7 @@ export const WelcomePage: React.FC = () => {
     } catch {
       setIsLoading(false);
       setAuthFlowLocked(false);
-      setErrorMessage('Could not verify migration code.');
+      setFieldErrors({ form: SERVICE_UNAVAILABLE_TEXT });
     }
   };
 
@@ -646,410 +740,435 @@ export const WelcomePage: React.FC = () => {
     return `${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
+  const inputBaseClass =
+    'w-full bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#9498B0] text-sm font-medium focus:outline-none focus:border-[#F5C754] focus:ring-2 focus:ring-[#FFE39A]/50 transition';
+
+  const serviceDownNotice =
+    serverStatus && serverStatus.ready === false ? SERVICE_UNAVAILABLE_TEXT : null;
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-[#FFFDF9] via-[#FFF0D9]/50 to-[#EDF4FF] text-[#292B42] flex flex-col justify-center items-center p-4 sm:p-6 md:p-10 relative overflow-hidden selection:bg-[#FFE39A] selection:text-[#292B42]">
-      {/* Background Ambience */}
-      <div className="absolute inset-0 pointer-events-none select-none z-0">
-        <div className="absolute top-10 left-12 w-64 h-64 bg-[#FFE39A]/35 rounded-full blur-3xl pointer-events-none animate-pulse-glow" />
-        <div className="absolute top-28 right-16 w-80 h-80 bg-[#C9B8F2]/25 rounded-full blur-3xl pointer-events-none animate-float-slow" />
-        <div className="absolute bottom-16 left-1/3 w-96 h-96 bg-[#A9D8F5]/30 rounded-full blur-3xl pointer-events-none" />
-        <div className="absolute top-12 left-1/4 text-2xl animate-float-slow opacity-60">✨</div>
-        <div className="absolute top-36 right-1/4 text-xl animate-drift opacity-60">⭐</div>
-        <div className="absolute bottom-24 right-1/3 text-2xl animate-pulse-glow opacity-50">✨</div>
+    <div className="min-h-screen w-full bg-gradient-to-br from-[#FFFDF9] via-[#FFF4DF]/45 to-[#EEF4FF] text-[#292B42] flex items-center justify-center px-4 py-6 sm:py-10 relative overflow-x-hidden selection:bg-[#FFE39A] selection:text-[#292B42]">
+      {/* Subtle Background Glows */}
+      <div className="absolute inset-0 pointer-events-none select-none overflow-hidden z-0">
+        <div className="absolute -top-12 -left-12 w-72 h-72 bg-[#FFE39A]/25 rounded-full blur-3xl" />
+        <div className="absolute -bottom-16 -right-12 w-80 h-80 bg-[#C9B8F2]/20 rounded-full blur-3xl" />
       </div>
 
-      {/* Main Storybook Card */}
-      <div className="w-full max-w-xl bg-white/95 backdrop-blur-2xl border-2 border-[#FFE39A] rounded-3xl p-6 sm:p-10 shadow-[0_20px_60px_rgba(41,43,66,0.08)] relative z-10">
-        {/* Brand Crest & Mascot */}
-        <div className="text-center mb-6">
-          <SpashtaMascot
-            mood="welcoming"
-            size="lg"
-            showSpeechBubble={true}
-            speechText={
-              step === 'totp_enroll'
-                ? 'Scan the QR code in Microsoft Authenticator to protect your sanctuary!'
-                : authTab === 'login'
-                ? "Welcome back! Open Microsoft Authenticator and enter your 6-digit code."
-                : "Welcome! I'm Spashy. Let's secure your sanctuary together."
-            }
-          />
-          <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-[#FFE39A] border border-[#F5C754] text-[#7A5B0B] text-xs font-black uppercase tracking-wider mt-3 shadow-sm">
-            <Sparkles className="w-3.5 h-3.5 text-[#F5C754]" />
-            <span>Personal Clarity Sanctuary</span>
-          </div>
-          <h1 className="text-3xl sm:text-4xl font-black font-display text-[#292B42] mt-2 tracking-tight">
+      {/* Centered Authentication Card */}
+      <div className="w-full max-w-md bg-white/95 backdrop-blur-xl border border-[#FFE39A] rounded-3xl p-6 sm:p-8 shadow-[0_18px_50px_rgba(41,43,66,0.08)] relative z-10">
+        {/* Minimal Mascot & Brand Header */}
+        <div className="flex flex-col items-center text-center mb-6">
+          <SpashtaMascot mood={successMessage ? 'celebrating' : 'welcoming'} size="md" showSpeechBubble={false} />
+          <h1 className="text-2xl sm:text-3xl font-black font-display text-[#292B42] mt-2 tracking-tight">
             Welcome to <span className="text-[#966E0C]">SPASHTA</span>
           </h1>
-          <p className="text-[#525672] text-sm sm:text-base mt-1.5 font-medium max-w-md mx-auto leading-relaxed">
-            "A little clarity. A world of possibilities."
+          <p className="text-[#525672] text-xs sm:text-sm mt-1 font-medium">
+            A little clarity. A world of possibilities.
           </p>
         </div>
 
-        {/* Existing active user quick return banner */}
-        {user && (
-          <div className="mb-6 p-4 rounded-2xl bg-[#FFF0D9] border-2 border-[#FFE39A] flex items-center justify-between shadow-sm">
-            <div>
-              <div className="text-xs text-[#7A5B0B] font-semibold">Welcome back, traveler</div>
-              <div className="text-sm font-black text-[#292B42]">{user.fullName}</div>
-            </div>
+        {/* Active Session Quick Return */}
+        {user && step === 'details' && (
+          <div className="mb-5 px-4 py-2.5 rounded-2xl bg-[#FFF6E5] border border-[#FFE39A] flex items-center justify-between gap-3">
+            <span className="text-xs font-bold text-[#292B42] truncate">
+              Signed in as {user.fullName}
+            </span>
             <button
+              type="button"
               onClick={() => navigateTo('dashboard')}
-              className="px-4 py-2 bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] rounded-xl text-xs font-black hover:scale-105 transition shadow-md cursor-pointer border border-[#F5C754]"
+              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] text-xs font-black shrink-0 cursor-pointer hover:brightness-95 transition"
             >
-              Resume Journey →
+              Open →
             </button>
           </div>
         )}
 
-        {/* Server Firebase Admin / Encryption Readiness Notice (Never Bypasses) */}
-        {serverStatus && serverStatus.ready === false && (
-          <div className="mb-6 p-4 rounded-2xl bg-amber-50 border-2 border-amber-300 text-amber-950 text-xs space-y-1.5 shadow-sm">
-            <div className="flex items-center gap-2 font-black uppercase tracking-wider text-amber-800">
-              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>Backend Firebase Admin Configuration Required</span>
-            </div>
-            <p className="leading-relaxed font-medium text-amber-900">
-              {serverStatus.blockerMessage ||
-                'Add valid FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY, and TOTP_ENCRYPTION_KEY to .env before Authenticator sessions can be issued.'}
-            </p>
-          </div>
-        )}
-
-        {/* Feedback Alerts */}
-        {errorMessage && (
-          <div className="mb-6 p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-900 text-xs sm:text-sm flex items-start gap-2.5 shadow-sm">
-            <AlertCircle className="w-5 h-5 shrink-0 text-rose-600 mt-0.5" />
-            <span className="font-semibold leading-relaxed">{errorMessage}</span>
-          </div>
-        )}
-
-        {successMessage && (
-          <div className="mb-6 p-4 rounded-2xl bg-emerald-50 border-2 border-emerald-300 text-emerald-900 text-xs sm:text-sm flex items-start gap-2.5 shadow-sm">
-            <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 mt-0.5" />
-            <span className="font-semibold leading-relaxed">{successMessage}</span>
-          </div>
-        )}
-
-        {/* MAIN STEP: LOG IN OR REGISTER */}
+        {/* INITIAL VIEW: LOG IN | REGISTER */}
         {step === 'details' && (
           <div className="space-y-5">
-            {/* Login / Sign Up Switch */}
-            <div className="grid grid-cols-2 bg-[#FFF0D9] p-1.5 rounded-2xl border-2 border-[#FFE39A] gap-1 shadow-inner">
+            {/* Segmented Tab Switcher */}
+            <div className="grid grid-cols-2 bg-[#FFF4DF] p-1 rounded-2xl border border-[#FFE39A] gap-1">
               <button
                 type="button"
                 onClick={() => {
                   setAuthTab('login');
                   clearFeedback();
                 }}
-                className={`py-2.5 px-4 rounded-xl text-xs font-black transition flex items-center justify-center gap-2 cursor-pointer ${
+                className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-black transition cursor-pointer ${
                   authTab === 'login'
-                    ? 'bg-white text-[#292B42] shadow-sm border border-[#FFE39A]'
+                    ? 'bg-white text-[#292B42] shadow-sm border border-[#FFE39A]/80'
                     : 'text-[#525672] hover:text-[#292B42]'
                 }`}
               >
-                <LogIn className="w-4 h-4 text-[#7A5B0B]" />
-                <span>Log In</span>
+                Log In
               </button>
-
               <button
                 type="button"
                 onClick={() => {
                   setAuthTab('signup');
                   clearFeedback();
                 }}
-                className={`py-2.5 px-4 rounded-xl text-xs font-black transition flex items-center justify-center gap-2 cursor-pointer ${
+                className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-black transition cursor-pointer ${
                   authTab === 'signup'
-                    ? 'bg-white text-[#292B42] shadow-sm border border-[#FFE39A]'
+                    ? 'bg-white text-[#292B42] shadow-sm border border-[#FFE39A]/80'
                     : 'text-[#525672] hover:text-[#292B42]'
                 }`}
               >
-                <UserPlus className="w-4 h-4 text-[#7A5B0B]" />
-                <span>Register</span>
+                Register
               </button>
             </div>
 
-            {/* EXISTING USER LOGIN — MICROSOFT AUTHENTICATOR ONLY */}
+            {/* LOGIN FORM */}
             {authTab === 'login' && (
-              <form onSubmit={handleTotpLogin} className="space-y-4">
-                <div className="p-3.5 rounded-2xl bg-[#FFFDF9] border border-[#FFE39A] flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-[#FFF0D9] border border-[#FFE39A] flex items-center justify-center shrink-0">
-                    <Smartphone className="w-5 h-5 text-[#7A5B0B]" />
-                  </div>
-                  <p className="text-xs text-[#525672] font-medium leading-snug">
-                    Open <strong className="text-[#292B42]">Microsoft Authenticator</strong> on your phone and enter your current 6-digit verification code.
-                  </p>
-                </div>
-
+              <form onSubmit={handleTotpLogin} className="space-y-4" noValidate>
                 <div>
-                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                    Registered Email
+                  <label htmlFor="login-email" className="block text-xs font-bold text-[#292B42] mb-1.5">
+                    Email Address
                   </label>
                   <div className="relative">
-                    <Mail className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                    <Mail className="w-4 h-4 text-[#8C6D1F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
+                      id="login-email"
                       type="email"
+                      autoComplete="email"
                       required
-                      placeholder="your.email@example.com"
+                      placeholder="you@example.com"
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
+                      }}
+                      className={`${inputBaseClass} pl-10 pr-4 py-2.5 ${
+                        fieldErrors.email ? 'border-rose-400 focus:border-rose-500' : ''
+                      }`}
                     />
                   </div>
+                  {fieldErrors.email && (
+                    <p className="mt-1.5 text-xs text-rose-600 font-semibold flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{fieldErrors.email}</span>
+                    </p>
+                  )}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                    6-Digit Authenticator Code
+                  <label htmlFor="login-totp" className="block text-xs font-bold text-[#292B42] mb-1.5">
+                    Microsoft Authenticator Code
                   </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    required
-                    maxLength={6}
-                    placeholder="• • • • • •"
-                    value={totpCode}
-                    onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
-                    className="w-full py-3.5 text-center tracking-[0.5em] font-mono text-xl font-black bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] focus:outline-none focus:border-[#F5C754] shadow-inner"
-                  />
+                  <div className="relative">
+                    <Smartphone className="w-4 h-4 text-[#8C6D1F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="login-totp"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      required
+                      maxLength={6}
+                      placeholder="6-digit code"
+                      value={totpCode}
+                      onChange={(e) => {
+                        setTotpCode(e.target.value.replace(/\D/g, ''));
+                        if (fieldErrors.code) setFieldErrors((p) => ({ ...p, code: undefined }));
+                      }}
+                      className={`${inputBaseClass} pl-10 pr-4 py-2.5 font-mono tracking-[0.25em] text-base font-bold ${
+                        fieldErrors.code ? 'border-rose-400 focus:border-rose-500' : ''
+                      }`}
+                    />
+                  </div>
+                  {fieldErrors.code && (
+                    <p className="mt-1.5 text-xs text-rose-600 font-semibold flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{fieldErrors.code}</span>
+                    </p>
+                  )}
                 </div>
 
-                <button
-                  type="submit"
-                  disabled={isLoading}
-                  className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:shadow-xl hover:scale-102 active:scale-98 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
-                >
-                  {isLoading ? (
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <>
-                      <span>Verify and Log In</span>
-                      <ArrowRight className="w-4 h-4 stroke-[3]" />
-                    </>
-                  )}
-                </button>
+                <div>
+                  <button
+                    type="submit"
+                    disabled={isLoading}
+                    className="w-full py-3 px-5 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm shadow-sm hover:shadow-md hover:brightness-[0.99] active:scale-[0.99] disabled:opacity-60 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+                  >
+                    {isLoading ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <>
+                        <span>Log In</span>
+                        <ArrowRight className="w-4 h-4 stroke-[2.5]" />
+                      </>
+                    )}
+                  </button>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-[#525672] font-semibold">
+                  {(fieldErrors.form || serviceDownNotice) && (
+                    <p className="mt-2.5 text-xs text-rose-700 font-semibold text-center flex items-center justify-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{fieldErrors.form || serviceDownNotice}</span>
+                    </p>
+                  )}
+
+                  {successMessage && (
+                    <p className="mt-2.5 text-xs text-emerald-700 font-semibold text-center flex items-center justify-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>{successMessage}</span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#FFE39A]/60 text-xs font-semibold text-[#525672]">
                   <button
                     type="button"
                     onClick={() => {
                       clearFeedback();
                       setStep('recovery_code_login');
                     }}
-                    className="text-[#7A5B0B] hover:underline cursor-pointer flex items-center gap-1"
+                    className="text-[#8C6D1F] hover:text-[#292B42] hover:underline cursor-pointer"
                   >
-                    <KeyRound className="w-3.5 h-3.5" />
-                    <span>Use Recovery Code</span>
+                    Use Recovery Code
                   </button>
-
                   <button
                     type="button"
                     onClick={() => {
                       clearFeedback();
                       setStep('lost_device_recovery');
                     }}
-                    className="text-[#525672] hover:text-[#292B42] hover:underline cursor-pointer"
+                    className="hover:text-[#292B42] hover:underline cursor-pointer"
                   >
-                    Lost phone / Re-enroll device?
+                    Lost Device / Recover Account
                   </button>
                 </div>
               </form>
             )}
 
-            {/* NEW USER REGISTRATION — EMAIL + PASSWORD + VERIFICATION -> AUTHENTICATOR */}
+            {/* REGISTRATION FORM */}
             {authTab === 'signup' && (
-              <form onSubmit={handleSignupSubmit} className="space-y-4">
+              <form onSubmit={handleSignupSubmit} className="space-y-3.5" noValidate>
                 <div>
-                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+                  <label htmlFor="reg-name" className="block text-xs font-bold text-[#292B42] mb-1">
                     Full Name
                   </label>
                   <div className="relative">
-                    <User className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                    <User className="w-4 h-4 text-[#8C6D1F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
+                      id="reg-name"
                       type="text"
+                      autoComplete="name"
                       required
-                      placeholder="e.g. Jyothika"
+                      placeholder="Your name"
                       value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
-                      className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
+                      onChange={(e) => {
+                        setFullName(e.target.value);
+                        if (fieldErrors.fullName) setFieldErrors((p) => ({ ...p, fullName: undefined }));
+                      }}
+                      className={`${inputBaseClass} pl-10 pr-4 py-2.5 ${
+                        fieldErrors.fullName ? 'border-rose-400' : ''
+                      }`}
                     />
                   </div>
+                  {fieldErrors.fullName && (
+                    <p className="mt-1 text-xs text-rose-600 font-semibold">{fieldErrors.fullName}</p>
+                  )}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                    Age
+                  <label htmlFor="reg-email" className="block text-xs font-bold text-[#292B42] mb-1">
+                    Email Address
                   </label>
                   <div className="relative">
-                    <Calendar className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
+                    <Mail className="w-4 h-4 text-[#8C6D1F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
-                      type="number"
-                      min="10"
-                      max="115"
+                      id="reg-email"
+                      type="email"
+                      autoComplete="email"
                       required
-                      value={age}
-                      onChange={(e) => setAge(e.target.value === '' ? '' : parseInt(e.target.value, 10))}
-                      className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
+                      placeholder="you@example.com"
+                      value={email}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
+                      }}
+                      className={`${inputBaseClass} pl-10 pr-4 py-2.5 ${
+                        fieldErrors.email ? 'border-rose-400' : ''
+                      }`}
                     />
+                  </div>
+                  {fieldErrors.email && (
+                    <p className="mt-1 text-xs text-rose-600 font-semibold">{fieldErrors.email}</p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label htmlFor="reg-password" className="block text-xs font-bold text-[#292B42] mb-1">
+                      Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-[#8C6D1F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="reg-password"
+                        type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        required
+                        minLength={8}
+                        placeholder="Min 8 characters"
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (fieldErrors.password) setFieldErrors((p) => ({ ...p, password: undefined }));
+                        }}
+                        className={`${inputBaseClass} pl-10 pr-10 py-2.5 ${
+                          fieldErrors.password ? 'border-rose-400' : ''
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[#525672] hover:text-[#292B42] cursor-pointer"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    {fieldErrors.password && (
+                      <p className="mt-1 text-xs text-rose-600 font-semibold">{fieldErrors.password}</p>
+                    )}
+                  </div>
+
+                  <div>
+                    <label htmlFor="reg-age" className="block text-xs font-bold text-[#292B42] mb-1">
+                      Age
+                    </label>
+                    <div className="relative">
+                      <Calendar className="w-4 h-4 text-[#8C6D1F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="reg-age"
+                        type="number"
+                        min="10"
+                        max="115"
+                        required
+                        value={age}
+                        onChange={(e) => {
+                          setAge(e.target.value === '' ? '' : parseInt(e.target.value, 10));
+                          if (fieldErrors.age) setFieldErrors((p) => ({ ...p, age: undefined }));
+                        }}
+                        className={`${inputBaseClass} pl-9 pr-3 py-2.5 ${
+                          fieldErrors.age ? 'border-rose-400' : ''
+                        }`}
+                      />
+                    </div>
+                    {fieldErrors.age && (
+                      <p className="mt-1 text-xs text-rose-600 font-semibold">{fieldErrors.age}</p>
+                    )}
                   </div>
                 </div>
 
                 {isMinor && (
-                  <div className="p-4 rounded-2xl bg-[#FFF0D9] border-2 border-[#FFE39A] space-y-3 animate-fadeIn">
-                    <div className="flex items-center gap-2 text-[#7A5B0B] font-black text-xs uppercase tracking-wider">
-                      <Shield className="w-4 h-4 text-[#F5C754]" />
-                      Minor Safety &amp; Guardian Consent
+                  <div className="p-3.5 rounded-2xl bg-[#FFF6E5] border border-[#FFE39A] space-y-2.5">
+                    <div className="flex items-center gap-1.5 text-[#8C6D1F] font-bold text-xs">
+                      <Shield className="w-3.5 h-3.5 text-[#F5C754]" />
+                      <span>Guardian Consent Required (Under 18)</span>
                     </div>
-                    <p className="text-xs text-[#525672] leading-relaxed font-medium">
-                      SPASHTA protects under-18 travelers with wholesome reflection rules. Soulmate Mode is strictly disabled.
-                    </p>
                     <div>
-                      <label className="block text-[11px] font-bold text-[#292B42] mb-1">
-                        Parent or Legal Guardian Email
-                      </label>
                       <input
                         type="email"
                         required
-                        placeholder="parent@domain.com"
+                        placeholder="Parent or guardian email"
                         value={guardianEmail}
-                        onChange={(e) => setGuardianEmail(e.target.value)}
-                        className="w-full px-3.5 py-2.5 bg-white border-2 border-[#FFE39A] rounded-xl text-[#292B42] text-xs focus:ring-2 focus:ring-[#FFE39A]"
+                        onChange={(e) => {
+                          setGuardianEmail(e.target.value);
+                          if (fieldErrors.guardianEmail) {
+                            setFieldErrors((p) => ({ ...p, guardianEmail: undefined }));
+                          }
+                        }}
+                        className="w-full px-3.5 py-2 bg-white border border-[#FFE39A] rounded-xl text-xs font-medium text-[#292B42] focus:outline-none focus:border-[#F5C754]"
                       />
+                      {fieldErrors.guardianEmail && (
+                        <p className="mt-1 text-xs text-rose-600 font-semibold">{fieldErrors.guardianEmail}</p>
+                      )}
                     </div>
-                    <label className="flex items-start gap-2.5 text-xs text-[#525672] cursor-pointer pt-1 font-medium">
+                    <label className="flex items-start gap-2 text-xs text-[#525672] cursor-pointer font-medium">
                       <input
                         type="checkbox"
                         checked={guardianConsentGiven}
-                        onChange={(e) => setGuardianConsentGiven(e.target.checked)}
-                        className="mt-0.5 rounded accent-[#F5C754] w-4 h-4"
+                        onChange={(e) => {
+                          setGuardianConsentGiven(e.target.checked);
+                          if (fieldErrors.guardianConsent) {
+                            setFieldErrors((p) => ({ ...p, guardianConsent: undefined }));
+                          }
+                        }}
+                        className="mt-0.5 rounded accent-[#F5C754] w-4 h-4 shrink-0"
                       />
-                      <span>
-                        I confirm my parent or legal guardian approves my registration and Authenticator setup.
-                      </span>
+                      <span>I have parent or legal guardian consent to join SPASHTA.</span>
                     </label>
+                    {fieldErrors.guardianConsent && (
+                      <p className="text-xs text-rose-600 font-semibold">{fieldErrors.guardianConsent}</p>
+                    )}
                   </div>
                 )}
 
-                <div>
-                  <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                    Email Address
-                  </label>
-                  <div className="relative">
-                    <Mail className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
-                    <input
-                      type="email"
-                      required
-                      placeholder="your.email@example.com"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="w-full pl-10 pr-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] placeholder-[#8C90A8] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A] font-medium"
-                    />
-                  </div>
-                </div>
+                <div className="pt-1">
+                  <button
+                    type="submit"
+                    disabled={isLoading}
+                    className="w-full py-3 px-5 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm shadow-sm hover:shadow-md hover:brightness-[0.99] active:scale-[0.99] disabled:opacity-60 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+                  >
+                    {isLoading ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <>
+                        <span>Create Account</span>
+                        <ArrowRight className="w-4 h-4 stroke-[2.5]" />
+                      </>
+                    )}
+                  </button>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                      Account Password
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
-                      <input
-                        type="password"
-                        required
-                        minLength={8}
-                        placeholder="Min 8 chars"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        className="w-full pl-10 pr-3 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A]"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                      Confirm Password
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-[#7A5B0B] absolute left-3.5 top-3.5" />
-                      <input
-                        type="password"
-                        required
-                        minLength={8}
-                        placeholder="Repeat password"
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        className="w-full pl-10 pr-3 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] text-sm focus:outline-none focus:ring-2 focus:ring-[#FFE39A]"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <p className="text-[11px] text-[#525672] font-medium leading-relaxed">
-                  Used strictly to verify email ownership during setup and recovery. Daily logins use Microsoft Authenticator.
-                </p>
-
-                <button
-                  type="submit"
-                  disabled={isLoading}
-                  className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:shadow-xl hover:scale-102 active:scale-98 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
-                >
-                  {isLoading ? (
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <>
-                      <span>Register &amp; Verify Email</span>
-                      <ArrowRight className="w-4 h-4 stroke-[3]" />
-                    </>
+                  {(fieldErrors.form || serviceDownNotice) && (
+                    <p className="mt-2.5 text-xs text-rose-700 font-semibold text-center flex items-center justify-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{fieldErrors.form || serviceDownNotice}</span>
+                    </p>
                   )}
-                </button>
+                </div>
               </form>
             )}
-
-            {/* Discrete One-Time Legacy Migration Link */}
-            <div className="pt-3 border-t border-[#FFE39A]/80 text-center">
-              <button
-                type="button"
-                onClick={() => {
-                  clearFeedback();
-                  setStep('legacy_migration');
-                }}
-                className="text-[11px] font-bold text-[#7A5B0B] hover:underline cursor-pointer"
-              >
-                Existing Google or Email OTP user? Complete one-time Authenticator upgrade →
-              </button>
-            </div>
           </div>
         )}
 
-        {/* STEP 2 (NEW USER): VERIFY FIREBASE EMAIL LINK */}
+        {/* STEP 2 (SIGN UP): VERIFY EMAIL OWNERSHIP LINK */}
         {step === 'verify_email' && (
-          <div className="space-y-5 text-center animate-fadeIn">
-            <div className="w-14 h-14 bg-[#FFF0D9] border-2 border-[#FFE39A] rounded-3xl mx-auto flex items-center justify-center">
-              <Mail className="w-7 h-7 text-[#7A5B0B]" />
+          <div className="space-y-4 text-center">
+            <div className="w-12 h-12 bg-[#FFF4DF] border border-[#FFE39A] rounded-2xl mx-auto flex items-center justify-center">
+              <Mail className="w-6 h-6 text-[#8C6D1F]" />
             </div>
             <div>
-              <h2 className="text-xl font-black font-display text-[#292B42]">Verify Your Email Ownership</h2>
-              <p className="text-xs text-[#525672] mt-1.5 max-w-sm mx-auto leading-relaxed font-medium">
-                We sent a verification link to <strong className="text-[#292B42]">{email}</strong>. Open your inbox, click the link, then press the button below to generate your Microsoft Authenticator QR code.
+              <h2 className="text-lg font-black font-display text-[#292B42]">Verify Your Email</h2>
+              <p className="text-xs text-[#525672] mt-1 leading-relaxed font-medium">
+                Click the verification link sent to <strong className="text-[#292B42]">{email}</strong>, then continue to link Microsoft Authenticator.
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={handleConfirmEmailVerified}
-              disabled={isLoading}
-              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-md hover:scale-102 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
-            >
-              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : "I've Verified My Email — Set Up Authenticator →"}
-            </button>
+            {successMessage && (
+              <p className="text-xs text-emerald-700 font-semibold flex items-center justify-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{successMessage}</span>
+              </p>
+            )}
 
-            <div className="flex items-center justify-between text-xs pt-2 border-t border-[#FFE39A]">
+            <div>
               <button
                 type="button"
-                onClick={resetToMainAuth}
-                className="text-[#525672] hover:text-[#292B42] underline font-bold cursor-pointer"
+                onClick={handleConfirmEmailVerified}
+                disabled={isLoading}
+                className="w-full py-3 px-5 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-sm hover:shadow-md transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
               >
+                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : "I've Verified My Email — Continue"}
+              </button>
+              {fieldErrors.form && (
+                <p className="mt-2 text-xs text-rose-600 font-semibold">{fieldErrors.form}</p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between text-xs pt-2 border-t border-[#FFE39A]/60 font-semibold text-[#525672]">
+              <button type="button" onClick={resetToMainAuth} className="hover:text-[#292B42] hover:underline cursor-pointer">
                 Back
               </button>
               <button
@@ -1059,50 +1178,51 @@ export const WelcomePage: React.FC = () => {
                   clearFeedback();
                   try {
                     await resendEmailVerificationLink();
-                    setSuccessMessage('Verification link re-sent to your email inbox.');
+                    setSuccessMessage('Verification link re-sent.');
                   } catch (e: any) {
-                    setErrorMessage(e?.message || 'Please wait a moment before requesting another link.');
+                    setFieldErrors({
+                      form: sanitizeUiError(e?.message, 'Please wait a moment before requesting another link.'),
+                    });
                   }
                 }}
-                className="text-[#7A5B0B] font-black hover:underline cursor-pointer"
+                className="text-[#8C6D1F] hover:underline cursor-pointer"
               >
-                Re-send verification link
+                Re-send link
               </button>
             </div>
           </div>
         )}
 
-        {/* STEP 3: MICROSOFT AUTHENTICATOR QR ENROLLMENT */}
+        {/* STEP 3: SEPARATE MICROSOFT AUTHENTICATOR QR SETUP SCREEN */}
         {step === 'totp_enroll' && (
-          <div className="space-y-5 animate-fadeIn">
+          <div className="space-y-4">
             <div className="text-center">
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF0D9] border border-[#FFE39A] text-[11px] font-black text-[#7A5B0B] mb-2">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF4DF] border border-[#FFE39A] text-[11px] font-bold text-[#8C6D1F] mb-1.5">
                 <QrCode className="w-3.5 h-3.5" />
                 <span>
                   {isLegacyMigrationFlow
-                    ? 'Upgrade to Microsoft Authenticator'
+                    ? 'Upgrade Account'
                     : isReenrollFlow
-                    ? 'Re-link Microsoft Authenticator'
-                    : 'Set Up Microsoft Authenticator'}
+                    ? 'Re-link Authenticator'
+                    : 'Set Up Authenticator'}
                 </span>
                 {enrollSecondsLeft > 0 && (
-                  <span className="ml-1 text-[#292B42]">• Expires in {formatTimer(enrollSecondsLeft)}</span>
+                  <span className="text-[#292B42]">• {formatTimer(enrollSecondsLeft)}</span>
                 )}
               </div>
-              <h2 className="text-xl font-black font-display text-[#292B42]">Scan With Microsoft Authenticator</h2>
-              <p className="text-xs text-[#525672] mt-1 font-medium leading-relaxed">
-                Open <strong>Microsoft Authenticator</strong> → Tap <strong>+ (Add account)</strong> → Choose{' '}
-                <strong>Other account (Google, Facebook, etc.)</strong> → Scan this QR code.
+              <h2 className="text-lg font-black font-display text-[#292B42]">Scan with Microsoft Authenticator</h2>
+              <p className="text-xs text-[#525672] mt-1 font-medium">
+                Tap <strong>+ → Other account</strong> in Microsoft Authenticator and scan below.
               </p>
             </div>
 
             {qrCodeDataUrl && (
               <div className="flex flex-col items-center">
-                <div className="p-4 bg-white border-2 border-[#FFE39A] rounded-3xl shadow-md">
+                <div className="p-3 bg-white border border-[#FFE39A] rounded-2xl shadow-sm">
                   <img
                     src={qrCodeDataUrl}
-                    alt="Microsoft Authenticator Setup QR Code"
-                    className="w-48 h-48 rounded-xl"
+                    alt="Microsoft Authenticator QR Code"
+                    className="w-40 h-40 rounded-lg"
                   />
                 </div>
                 {manualEntryKey && (
@@ -1110,12 +1230,12 @@ export const WelcomePage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setShowManualKey((s) => !s)}
-                      className="text-[11px] font-bold text-[#7A5B0B] hover:underline cursor-pointer"
+                      className="text-[11px] font-bold text-[#8C6D1F] hover:underline cursor-pointer"
                     >
-                      {showManualKey ? 'Hide manual setup key' : "Can't scan camera QR? Show manual setup key"}
+                      {showManualKey ? 'Hide setup key' : "Can't scan? Enter setup key manually"}
                     </button>
                     {showManualKey && (
-                      <div className="mt-1.5 px-3 py-1.5 rounded-xl bg-[#FFF9EE] border border-[#FFE39A] font-mono text-[11px] font-bold text-[#292B42] select-all">
+                      <div className="mt-1 px-3 py-1.5 rounded-xl bg-[#FFFDF9] border border-[#FFE39A] font-mono text-[11px] font-bold text-[#292B42] select-all break-all">
                         {manualEntryKey}
                       </div>
                     )}
@@ -1124,31 +1244,45 @@ export const WelcomePage: React.FC = () => {
               </div>
             )}
 
-            <form onSubmit={handleVerifySetupCode} className="space-y-4">
+            <form onSubmit={handleVerifySetupCode} className="space-y-3.5" noValidate>
               <div>
-                <label className="block text-center text-xs font-black uppercase tracking-wider text-[#292B42] mb-2">
-                  Enter Current 6-Digit Setup Code
+                <label htmlFor="setup-totp" className="block text-xs font-bold text-[#292B42] mb-1.5 text-center">
+                  Enter 6-digit code from Authenticator
                 </label>
                 <input
+                  id="setup-totp"
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
                   required
                   maxLength={6}
-                  placeholder="• • • • • •"
+                  placeholder="000000"
                   value={totpCode}
-                  onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
-                  className="w-full py-3.5 text-center tracking-[0.5em] font-mono text-2xl font-black bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-[#292B42] focus:outline-none focus:border-[#F5C754] shadow-inner"
+                  onChange={(e) => {
+                    setTotpCode(e.target.value.replace(/\D/g, ''));
+                    if (fieldErrors.code) setFieldErrors((p) => ({ ...p, code: undefined }));
+                  }}
+                  className={`${inputBaseClass} py-2.5 text-center tracking-[0.4em] font-mono text-lg font-bold ${
+                    fieldErrors.code ? 'border-rose-400' : ''
+                  }`}
                 />
+                {fieldErrors.code && (
+                  <p className="mt-1.5 text-xs text-rose-600 font-semibold text-center">{fieldErrors.code}</p>
+                )}
               </div>
 
-              <button
-                type="submit"
-                disabled={isLoading || totpCode.length !== 6}
-                className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm tracking-wide shadow-md hover:scale-102 disabled:opacity-40 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
-              >
-                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify Setup Code & Activate'}
-              </button>
+              <div>
+                <button
+                  type="submit"
+                  disabled={isLoading || totpCode.length !== 6}
+                  className="w-full py-3 px-5 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-sm hover:shadow-md disabled:opacity-50 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+                >
+                  {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify & Activate'}
+                </button>
+                {fieldErrors.form && (
+                  <p className="mt-2 text-xs text-rose-600 font-semibold text-center">{fieldErrors.form}</p>
+                )}
+              </div>
 
               <div className="text-center">
                 <button
@@ -1162,9 +1296,9 @@ export const WelcomePage: React.FC = () => {
                     }
                     resetToMainAuth();
                   }}
-                  className="text-xs text-[#525672] hover:text-[#292B42] underline font-bold cursor-pointer"
+                  className="text-xs text-[#525672] hover:text-[#292B42] hover:underline font-semibold cursor-pointer"
                 >
-                  Cancel Enrollment
+                  Cancel setup
                 </button>
               </div>
             </form>
@@ -1173,260 +1307,311 @@ export const WelcomePage: React.FC = () => {
 
         {/* STEP 4: MANDATORY ONE-TIME RECOVERY CODES */}
         {step === 'recovery_codes' && (
-          <div className="space-y-5 animate-fadeIn">
+          <div className="space-y-4">
             <div className="text-center">
-              <div className="w-12 h-12 bg-[#FFF0D9] border-2 border-[#FFE39A] rounded-2xl mx-auto flex items-center justify-center mb-2">
-                <KeyRound className="w-6 h-6 text-[#7A5B0B]" />
+              <div className="w-11 h-11 bg-[#FFF4DF] border border-[#FFE39A] rounded-2xl mx-auto flex items-center justify-center mb-2">
+                <KeyRound className="w-5 h-5 text-[#8C6D1F]" />
               </div>
-              <h2 className="text-xl font-black font-display text-[#292B42]">Save Your Recovery Codes</h2>
-              <p className="text-xs text-[#525672] mt-1 font-medium leading-relaxed">
-                Each code works <strong>once</strong> to recover access if you lose your phone. They will not be shown again.
+              <h2 className="text-lg font-black font-display text-[#292B42]">Save Recovery Codes</h2>
+              <p className="text-xs text-[#525672] mt-1 font-medium">
+                Each code works once if you lose your phone. Keep them offline.
               </p>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 p-4 rounded-2xl bg-[#FFFDF9] border-2 border-[#FFE39A] font-mono text-xs font-black text-[#292B42] text-center">
+            <div className="grid grid-cols-2 gap-2 p-3 rounded-2xl bg-[#FFFDF9] border border-[#FFE39A] font-mono text-xs font-bold text-[#292B42] text-center">
               {recoveryCodes.map((code, i) => (
-                <div key={i} className="py-1.5 px-2 rounded-lg bg-[#FFF0D9]/60 border border-[#FFE39A]/80">
+                <div key={i} className="py-1.5 px-2 rounded-lg bg-[#FFF4DF]/70">
                   {code}
                 </div>
               ))}
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
                 onClick={handleCopyRecoveryCodes}
-                className="py-2.5 px-3 rounded-xl bg-white hover:bg-[#FFF9EE] border-2 border-[#FFE39A] text-xs font-black text-[#292B42] flex items-center justify-center gap-1.5 cursor-pointer"
+                className="py-2 px-3 rounded-xl bg-white hover:bg-[#FFFDF9] border border-[#FFE39A] text-xs font-bold text-[#292B42] flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                <Copy className="w-3.5 h-3.5 text-[#7A5B0B]" />
-                <span>{copiedCodes ? 'Copied!' : 'Copy Codes'}</span>
+                <Copy className="w-3.5 h-3.5 text-[#8C6D1F]" />
+                <span>{copiedCodes ? 'Copied!' : 'Copy'}</span>
               </button>
               <button
                 type="button"
                 onClick={handleDownloadRecoveryCodes}
-                className="py-2.5 px-3 rounded-xl bg-white hover:bg-[#FFF9EE] border-2 border-[#FFE39A] text-xs font-black text-[#292B42] flex items-center justify-center gap-1.5 cursor-pointer"
+                className="py-2 px-3 rounded-xl bg-white hover:bg-[#FFFDF9] border border-[#FFE39A] text-xs font-bold text-[#292B42] flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                <Download className="w-3.5 h-3.5 text-[#7A5B0B]" />
+                <Download className="w-3.5 h-3.5 text-[#8C6D1F]" />
                 <span>Download .TXT</span>
               </button>
             </div>
 
-            <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-[#FFF0D9]/70 border border-[#FFE39A] text-xs text-[#292B42] font-semibold cursor-pointer">
+            <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-[#FFF6E5] border border-[#FFE39A] text-xs text-[#292B42] font-medium cursor-pointer">
               <input
                 type="checkbox"
                 checked={savedCodesConfirmed}
                 onChange={(e) => setSavedCodesConfirmed(e.target.checked)}
                 className="mt-0.5 rounded accent-[#F5C754] w-4 h-4 shrink-0"
               />
-              <span>I have stored these recovery codes securely and understand each code is single-use.</span>
+              <span>I have stored these single-use recovery codes safely.</span>
             </label>
 
-            <button
-              type="button"
-              disabled={isLoading || !savedCodesConfirmed}
-              onClick={handleFinishWithSavedRecoveryCodes}
-              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] via-[#FFD770] to-[#F5C754] text-[#292B42] font-black text-sm shadow-md hover:scale-102 disabled:opacity-40 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
-            >
-              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Confirm & Enter Sanctuary →'}
-            </button>
+            <div>
+              <button
+                type="button"
+                disabled={isLoading || !savedCodesConfirmed}
+                onClick={handleFinishWithSavedRecoveryCodes}
+                className="w-full py-3 px-5 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-sm hover:shadow-md disabled:opacity-50 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+              >
+                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Continue to SPASHTA →'}
+              </button>
+              {fieldErrors.form && (
+                <p className="mt-2 text-xs text-rose-600 font-semibold text-center">{fieldErrors.form}</p>
+              )}
+              {successMessage && (
+                <p className="mt-2 text-xs text-emerald-700 font-semibold text-center">{successMessage}</p>
+              )}
+            </div>
           </div>
         )}
 
         {/* RECOVERY CODE LOGIN */}
         {step === 'recovery_code_login' && (
-          <form onSubmit={handleRecoveryCodeLogin} className="space-y-4 animate-fadeIn">
+          <form onSubmit={handleRecoveryCodeLogin} className="space-y-4" noValidate>
             <button
               type="button"
               onClick={resetToMainAuth}
-              className="text-xs font-bold text-[#7A5B0B] hover:underline flex items-center gap-1 cursor-pointer"
+              className="text-xs font-bold text-[#8C6D1F] hover:underline flex items-center gap-1 cursor-pointer"
             >
-              <ArrowLeft className="w-3.5 h-3.5" /> Back to Authenticator Login
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Log In
             </button>
 
             <div>
-              <h2 className="text-xl font-black font-display text-[#292B42]">Log In With Recovery Code</h2>
-              <p className="text-xs text-[#525672] mt-1 font-medium">
-                Enter your registered email and one unused 12-character recovery code.
+              <h2 className="text-lg font-black font-display text-[#292B42]">Log In with Recovery Code</h2>
+              <p className="text-xs text-[#525672] mt-0.5 font-medium">
+                Enter your email and one unused recovery code.
               </p>
             </div>
 
             <div>
-              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                Registered Email
+              <label htmlFor="rc-email" className="block text-xs font-bold text-[#292B42] mb-1">
+                Email Address
               </label>
               <input
+                id="rc-email"
                 type="email"
                 required
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="your.email@example.com"
-                className="w-full px-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#FFE39A]"
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
+                }}
+                placeholder="you@example.com"
+                className={`${inputBaseClass} px-4 py-2.5`}
               />
+              {fieldErrors.email && <p className="mt-1 text-xs text-rose-600 font-semibold">{fieldErrors.email}</p>}
             </div>
 
             <div>
-              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                One-Time Recovery Code
+              <label htmlFor="rc-code" className="block text-xs font-bold text-[#292B42] mb-1">
+                Recovery Code
               </label>
               <input
+                id="rc-code"
                 type="text"
                 required
                 value={recoveryCodeInput}
-                onChange={(e) => setRecoveryCodeInput(e.target.value.toUpperCase())}
+                onChange={(e) => {
+                  setRecoveryCodeInput(e.target.value.toUpperCase());
+                  if (fieldErrors.recoveryCode) setFieldErrors((p) => ({ ...p, recoveryCode: undefined }));
+                }}
                 placeholder="XXXX-XXXX-XXXX"
-                className="w-full px-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl font-mono text-base font-black text-center tracking-wider focus:outline-none focus:border-[#F5C754]"
+                className={`${inputBaseClass} px-4 py-2.5 font-mono text-center tracking-wider font-bold`}
               />
+              {fieldErrors.recoveryCode && (
+                <p className="mt-1 text-xs text-rose-600 font-semibold">{fieldErrors.recoveryCode}</p>
+              )}
             </div>
 
-            <button
-              type="submit"
-              disabled={isLoading}
-              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-md hover:scale-102 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
-            >
-              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify Recovery Code & Log In'}
-            </button>
+            <div>
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="w-full py-3 px-5 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-sm hover:shadow-md transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+              >
+                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify & Log In'}
+              </button>
+              {fieldErrors.form && (
+                <p className="mt-2 text-xs text-rose-600 font-semibold text-center">{fieldErrors.form}</p>
+              )}
+              {successMessage && (
+                <p className="mt-2 text-xs text-emerald-700 font-semibold text-center">{successMessage}</p>
+              )}
+            </div>
           </form>
         )}
 
-        {/* LOST DEVICE RECOVERY (Verified Email + Password -> Re-enroll QR) */}
+        {/* LOST DEVICE / ACCOUNT RECOVERY */}
         {step === 'lost_device_recovery' && (
-          <form onSubmit={handleLostDevicePasswordVerify} className="space-y-4 animate-fadeIn">
+          <form onSubmit={handleLostDevicePasswordVerify} className="space-y-4" noValidate>
             <button
               type="button"
               onClick={resetToMainAuth}
-              className="text-xs font-bold text-[#7A5B0B] hover:underline flex items-center gap-1 cursor-pointer"
+              className="text-xs font-bold text-[#8C6D1F] hover:underline flex items-center gap-1 cursor-pointer"
             >
-              <ArrowLeft className="w-3.5 h-3.5" /> Back to Authenticator Login
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Log In
             </button>
 
             <div>
-              <h2 className="text-xl font-black font-display text-[#292B42]">Lost Authenticator Device Recovery</h2>
-              <p className="text-xs text-[#525672] mt-1 font-medium leading-relaxed">
-                Prove ownership using your verified email and account password (or reset your password via Firebase email link) to link a new Microsoft Authenticator device.
+              <h2 className="text-lg font-black font-display text-[#292B42]">Recover Account</h2>
+              <p className="text-xs text-[#525672] mt-0.5 font-medium">
+                Verify your account password to link a new Authenticator device.
               </p>
             </div>
 
             <div>
-              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
-                Registered Email
+              <label htmlFor="rec-email" className="block text-xs font-bold text-[#292B42] mb-1">
+                Email Address
               </label>
               <input
+                id="rec-email"
                 type="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="your.email@example.com"
-                className="w-full px-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-sm font-medium"
+                placeholder="you@example.com"
+                className={`${inputBaseClass} px-4 py-2.5`}
               />
             </div>
 
             <div>
-              <label className="block text-xs font-black uppercase tracking-wider text-[#292B42] mb-1.5">
+              <label htmlFor="rec-password" className="block text-xs font-bold text-[#292B42] mb-1">
                 Account Password
               </label>
               <input
+                id="rec-password"
                 type="password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter your password"
-                className="w-full px-4 py-3 bg-[#FFFDF9] border-2 border-[#FFE39A] rounded-2xl text-sm font-medium"
+                placeholder="Your account password"
+                className={`${inputBaseClass} px-4 py-2.5`}
               />
             </div>
 
-            <button
-              type="submit"
-              disabled={isLoading}
-              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-md hover:scale-102 transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
-            >
-              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify Ownership & Re-link Authenticator'}
-            </button>
+            <div>
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="w-full py-3 px-5 rounded-2xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] text-[#292B42] font-black text-sm shadow-sm hover:shadow-md transition flex items-center justify-center gap-2 cursor-pointer border border-[#F5C754]"
+              >
+                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Verify & Re-link Device'}
+              </button>
+              {fieldErrors.form && (
+                <p className="mt-2 text-xs text-rose-600 font-semibold text-center">{fieldErrors.form}</p>
+              )}
+              {successMessage && (
+                <p className="mt-2 text-xs text-emerald-700 font-semibold text-center">{successMessage}</p>
+              )}
+            </div>
 
-            <div className="text-center pt-1">
+            <div className="space-y-2 pt-2 border-t border-[#FFE39A]/60 text-center">
               <button
                 type="button"
                 disabled={isLoading}
                 onClick={async () => {
                   clearFeedback();
                   if (!email.trim().includes('@')) {
-                    setErrorMessage('Enter your registered email first to receive a password reset link.');
+                    setFieldErrors({ form: 'Enter your email address first.' });
                     return;
                   }
                   try {
                     await sendRecoveryPasswordReset(email.trim());
-                    setSuccessMessage('Password reset email requested. Check your inbox (if an email/password account exists).');
+                    setSuccessMessage('Password reset email requested if an account exists.');
                   } catch (e: any) {
-                    setErrorMessage(e?.message || 'Unable to send reset email.');
+                    setFieldErrors({
+                      form: sanitizeUiError(e?.message, 'Unable to send password reset email.'),
+                    });
                   }
                 }}
-                className="text-xs font-bold text-[#7A5B0B] hover:underline cursor-pointer"
+                className="block w-full text-xs font-bold text-[#8C6D1F] hover:underline cursor-pointer"
               >
-                Forgot password? Send Firebase email reset link
+                Forgot password? Send reset link
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  clearFeedback();
+                  setStep('legacy_migration');
+                }}
+                className="block w-full text-[11px] font-semibold text-[#525672] hover:text-[#292B42] hover:underline cursor-pointer"
+              >
+                Existing Google or Email OTP account? Complete migration →
               </button>
             </div>
           </form>
         )}
 
-        {/* TEMPORARY SAFE MIGRATION FOR EXISTING GOOGLE / EMAIL OTP USERS */}
+        {/* LEGACY MIGRATION FLOW (For existing un-migrated accounts) */}
         {step === 'legacy_migration' && (
-          <div className="space-y-5 animate-fadeIn">
+          <div className="space-y-4">
             <button
               type="button"
               onClick={resetToMainAuth}
-              className="text-xs font-bold text-[#7A5B0B] hover:underline flex items-center gap-1 cursor-pointer"
+              className="text-xs font-bold text-[#8C6D1F] hover:underline flex items-center gap-1 cursor-pointer"
             >
-              <ArrowLeft className="w-3.5 h-3.5" /> Back to Authenticator Login
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Log In
             </button>
 
             <div>
-              <h2 className="text-xl font-black font-display text-[#292B42]">
-                Upgrade Existing Account to Microsoft Authenticator
-              </h2>
-              <p className="text-xs text-[#525672] mt-1 font-medium leading-relaxed">
-                This one-time upgrade verifies ownership of your existing SPASHTA account while preserving your Firebase UID, Clarity Bricks, mood history, and My City. Once upgraded, legacy login methods are disabled for your account.
+              <h2 className="text-lg font-black font-display text-[#292B42]">Upgrade Existing Account</h2>
+              <p className="text-xs text-[#525672] mt-0.5 font-medium leading-relaxed">
+                Keep your progress, Clarity Bricks, and My City while switching to Microsoft Authenticator.
               </p>
             </div>
 
-            {/* Existing Google Users */}
-            <div className="p-4 rounded-2xl bg-[#FFFDF9] border-2 border-[#FFE39A] space-y-3">
-              <div className="text-xs font-black uppercase tracking-wider text-[#292B42]">
-                Option 1: Existing Google Sign-In Account
-              </div>
+            {fieldErrors.form && (
+              <p className="text-xs text-rose-600 font-semibold">{fieldErrors.form}</p>
+            )}
+            {successMessage && (
+              <p className="text-xs text-emerald-700 font-semibold">{successMessage}</p>
+            )}
+
+            <div className="p-3.5 rounded-2xl bg-[#FFFDF9] border border-[#FFE39A] space-y-2.5">
+              <div className="text-xs font-bold text-[#292B42]">Existing Google Sign-In Account</div>
               <button
                 type="button"
                 disabled={isLoading}
                 onClick={handleLegacyGoogleMigration}
-                className="w-full py-3 px-4 rounded-xl bg-white hover:bg-[#FFF9EE] border-2 border-[#FFE39A] text-xs font-black text-[#292B42] flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-[#FFF9EE] border border-[#FFE39A] text-xs font-bold text-[#292B42] cursor-pointer"
               >
-                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <span>Verify Google Account &amp; Enroll Authenticator</span>}
+                {isLoading ? <RefreshCw className="w-4 h-4 animate-spin mx-auto" /> : 'Verify Google & Enroll Authenticator'}
               </button>
             </div>
 
-            {/* Existing Email OTP Users */}
-            <div className="p-4 rounded-2xl bg-[#FFFDF9] border-2 border-[#FFE39A] space-y-3">
-              <div className="text-xs font-black uppercase tracking-wider text-[#292B42]">
-                Option 2: Existing Email OTP Account
-              </div>
+            <div className="p-3.5 rounded-2xl bg-[#FFFDF9] border border-[#FFE39A] space-y-2.5">
+              <div className="text-xs font-bold text-[#292B42]">Existing Email OTP Account</div>
               {!migrationOtpSent ? (
-                <form onSubmit={handleSendLegacyMigrationOtp} className="space-y-2.5">
+                <form onSubmit={handleSendLegacyMigrationOtp} className="space-y-2">
                   <input
                     type="email"
                     required
                     value={migrationEmail}
                     onChange={(e) => setMigrationEmail(e.target.value)}
-                    placeholder="Existing registered email"
-                    className="w-full px-3.5 py-2.5 bg-white border-2 border-[#FFE39A] rounded-xl text-xs font-medium"
+                    placeholder="Existing email address"
+                    className="w-full px-3.5 py-2 bg-white border border-[#FFE39A] rounded-xl text-xs font-medium"
                   />
+                  {fieldErrors.email && <p className="text-xs text-rose-600 font-semibold">{fieldErrors.email}</p>}
                   <button
                     type="submit"
                     disabled={isLoading}
-                    className="w-full py-2.5 px-4 rounded-xl bg-[#FFF0D9] hover:bg-[#FFE39A] border border-[#F5C754] text-xs font-black text-[#292B42] cursor-pointer"
+                    className="w-full py-2 px-4 rounded-xl bg-[#FFF4DF] hover:bg-[#FFE39A] border border-[#F5C754] text-xs font-bold text-[#292B42] cursor-pointer"
                   >
                     Send One-Time Migration Code
                   </button>
                 </form>
               ) : (
-                <form onSubmit={handleVerifyLegacyMigrationOtp} className="space-y-2.5">
+                <form onSubmit={handleVerifyLegacyMigrationOtp} className="space-y-2">
                   <input
                     type="text"
                     inputMode="numeric"
@@ -1435,28 +1620,21 @@ export const WelcomePage: React.FC = () => {
                     value={migrationOtpCode}
                     onChange={(e) => setMigrationOtpCode(e.target.value.replace(/\D/g, ''))}
                     placeholder="6-digit migration code"
-                    className="w-full py-2.5 text-center font-mono text-lg font-black bg-white border-2 border-[#FFE39A] rounded-xl"
+                    className="w-full py-2 text-center font-mono text-base font-bold bg-white border border-[#FFE39A] rounded-xl"
                   />
+                  {fieldErrors.code && <p className="text-xs text-rose-600 font-semibold">{fieldErrors.code}</p>}
                   <button
                     type="submit"
                     disabled={isLoading || migrationOtpCode.length !== 6}
-                    className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] border border-[#F5C754] text-xs font-black text-[#292B42] cursor-pointer"
+                    className="w-full py-2 px-4 rounded-xl bg-gradient-to-r from-[#FFE39A] to-[#F5C754] border border-[#F5C754] text-xs font-black text-[#292B42] cursor-pointer"
                   >
-                    Verify &amp; Proceed to Authenticator QR Setup
+                    Verify &amp; Proceed to Setup
                   </button>
                 </form>
               )}
             </div>
           </div>
         )}
-
-        {/* Disclaimer Notice */}
-        <div className="mt-8 pt-6 border-t border-[#FFE39A] text-center">
-          <div className="inline-flex items-center gap-1.5 text-[11px] text-[#525672] font-medium">
-            <Info className="w-3.5 h-3.5 text-[#F5C754]" />
-            <span>Notice: SPASHTA is a mindful clarity companion, not a replacement for clinical therapy.</span>
-          </div>
-        </div>
       </div>
     </div>
   );
